@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>straw — run huge LLMs through a tiny pipe</title>
+<meta name="description" content="straw is a CPU-only, safe-Rust LLM inference engine that streams model weights over HTTP Range requests, one layer at a time. A 1.5 TB model ran in 983 MB of RAM with no model on disk.">
+<link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+<meta property="og:title" content="straw — run huge LLMs through a tiny pipe">
+<meta property="og:description" content="Full network offload for LLM inference. Safe Rust, CPU only, one dependency.">
+<meta property="og:image" content="assets/logo.svg">
+<style>
+  :root {
+    --bg: #fafaf9; --card: #ffffff; --ink: #0f172a; --muted: #475569; --line: #e2e8f0;
+    --accent: #0d9488; --accent-ink: #ffffff; --code: #f1f5f9; --hero: #0f172a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0b1120; --card: #111a2e; --ink: #e2e8f0; --muted: #94a3b8; --line: #243049;
+      --accent: #2dd4bf; --accent-ink: #042f2e; --code: #0f172a; --hero: #0f172a;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0b1120; --card: #111a2e; --ink: #e2e8f0; --muted: #94a3b8; --line: #243049;
+    --accent: #2dd4bf; --accent-ink: #042f2e; --code: #0f172a; --hero: #0f172a;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.65 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  a { color: var(--accent); }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 16px; }
+  nav { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--bg) 88%, transparent);
+        backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+  nav .wrap { display: flex; align-items: center; gap: 18px; height: 56px; overflow-x: auto; white-space: nowrap; }
+  nav b { font-size: 18px; letter-spacing: -.01em; margin-right: auto; }
+  nav a { color: var(--muted); text-decoration: none; font-size: 14px; }
+  nav a:hover { color: var(--ink); }
+  nav button { background: none; border: 1px solid var(--line); color: var(--muted); border-radius: 8px;
+               padding: 4px 10px; cursor: pointer; font: inherit; font-size: 13px; }
+  header.hero { background: var(--hero); color: #f1f5f9; text-align: center; padding: 56px 0 48px; }
+  header.hero img.logo { width: min(620px, 100%); height: auto; }
+  header.hero h1 { font-size: clamp(24px, 4vw, 36px); line-height: 1.2; margin: 20px auto 12px; max-width: 760px; letter-spacing: -.02em; }
+  header.hero p { color: #94a3b8; max-width: 640px; margin: 0 auto 26px; }
+  .cta { display: inline-flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+  .btn { display: inline-block; padding: 10px 20px; border-radius: 10px; text-decoration: none; font-weight: 600;
+         border: 1px solid #334155; color: #f1f5f9; }
+  .btn.primary { background: #2dd4bf; color: #042f2e; border-color: #2dd4bf; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin: -28px auto 0; position: relative; }
+  .stat { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; }
+  .stat b { display: block; font-size: 28px; letter-spacing: -.02em; color: var(--accent); }
+  .stat span { color: var(--muted); font-size: 14px; }
+  section { padding: 56px 0 0; }
+  h2 { font-size: 28px; letter-spacing: -.02em; margin: 0 0 6px; }
+  .lead { color: var(--muted); margin: 0 0 24px; max-width: 720px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
+  .card h3 { margin: 0 0 6px; font-size: 17px; }
+  .card p { margin: 0; color: var(--muted); font-size: 15px; }
+  figure { margin: 24px 0 0; text-align: center; }
+  figure img { max-width: 100%; height: auto; border-radius: 14px; }
+  figcaption { color: var(--muted); font-size: 13px; margin-top: 8px; }
+  pre { background: var(--code); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; overflow-x: auto;
+        font: 14px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; margin: 0; }
+  .code { position: relative; margin: 14px 0; }
+  .code button { position: absolute; top: 8px; right: 8px; background: var(--card); color: var(--muted); border: 1px solid var(--line);
+                 border-radius: 8px; padding: 3px 9px; font-size: 12px; cursor: pointer; }
+  code { font: 0.92em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--code); padding: 1px 5px; border-radius: 5px; }
+  pre code { background: none; padding: 0; }
+  .tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 14px; background: var(--card); }
+  table { border-collapse: collapse; width: 100%; font-size: 15px; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  th { color: var(--muted); font-weight: 600; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; }
+  td.n, th.n { text-align: right; white-space: nowrap; }
+  .tag { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
+  .steps { counter-reset: s; display: grid; gap: 14px; }
+  .steps > div { counter-increment: s; position: relative; padding-left: 52px; }
+  .steps > div::before { content: counter(s); position: absolute; left: 0; top: 0; width: 36px; height: 36px; border-radius: 50%;
+        background: var(--accent); color: var(--accent-ink); font-weight: 700; display: grid; place-items: center; }
+  .steps h3 { margin: 0 0 4px; font-size: 17px; }
+  .steps p { margin: 0 0 6px; color: var(--muted); }
+  .note { border-left: 4px solid var(--accent); background: var(--card); padding: 12px 16px; border-radius: 0 12px 12px 0; margin: 20px 0 0; color: var(--muted); }
+  ul.plain { padding-left: 20px; color: var(--muted); }
+  ul.plain li { margin: 4px 0; }
+  footer { margin-top: 72px; border-top: 1px solid var(--line); padding: 28px 0 40px; color: var(--muted); font-size: 14px; text-align: center; }
+  @media (max-width: 640px) { section { padding-top: 40px; } header.hero { padding-top: 36px; } }
+</style>
+</head>
+<body>
+<nav>
+  <div class="wrap">
+    <b>straw</b>
+    <a href="#why">Why</a><a href="#start">Quick start</a><a href="#how">How it works</a>
+    <a href="#models">Models</a><a href="#numbers">Numbers</a><a href="#add">Add a model</a><a href="#honest">Honest notes</a>
+    <a href="https://github.com/agustinastie2/Http-engine">GitHub</a>
+    <button id="theme" type="button" aria-label="Toggle theme">Theme</button>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="wrap">
+    <img class="logo" src="assets/logo.svg" alt="straw: run huge LLMs through a tiny pipe">
+    <h1>Run a 1.5-trillion-byte language model on a machine with 1&nbsp;GB of free RAM and no model on disk.</h1>
+    <p>straw streams weights over HTTP Range requests, one layer at a time, and only the experts the router picked.
+       Safe Rust. CPU only. One dependency.</p>
+    <div class="cta">
+      <a class="btn primary" href="#start">Get started</a>
+      <a class="btn" href="https://github.com/agustinastie2/Http-engine">View on GitHub</a>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="stats">
+    <div class="stat"><b>983 MB</b><span>peak RAM while answering with the 1.5 TB Kimi K3.1 Pro</span></div>
+    <div class="stat"><b>0 bytes</b><span>of model written to disk (the cache is optional)</span></div>
+    <div class="stat"><b>0</b><span><code>unsafe</code> blocks in straw's own code</span></div>
+    <div class="stat"><b>3</b><span>model families: Gemma 4, DeepSeek V4.1, Kimi K3.1</span></div>
+  </div>
+
+  <section id="why">
+    <h2>Big models don't have to fit</h2>
+    <p class="lead">Instead of loading a model, straw reads exactly the byte ranges it needs from a web server, uses them for the
+      whole block of prompt tokens, and drops them. Only the hidden state and the KV cache stay in memory.</p>
+    <div class="grid">
+      <div class="card"><h3>Tiny footprint</h3><p>The working-memory budget is a flag (<code>--mem</code>). Gemma 4 26B peaks at 51 MB with <code>--mem 8M</code>.</p></div>
+      <div class="card"><h3>Full network offload</h3><p>The model never has to touch your disk. A local cache is optional and only makes the second sip faster.</p></div>
+      <div class="card"><h3>Pluggable models</h3><p>A model is one file plus one line in a registry. Adding architectures is meant to be easy.</p></div>
+      <div class="card"><h3>Checked, not vibes</h3><p>Tiny models match llama.cpp within 0.06% of logit range; tokenizers are identical on the real vocabularies.</p></div>
+    </div>
+    <div class="note"><b>Honest label on the tin:</b> it is slow. A token from the 1.5 TB model costs about 87 GB of traffic.
+      straw is for the cases where &ldquo;slow but works&rdquo; beats &ldquo;doesn't fit&rdquo;.</div>
+  </section>
+
+  <section id="start">
+    <h2>Quick start</h2>
+    <p class="lead">You need a recent stable Rust toolchain (2024 edition) and an internet connection. No model download step, no Python, no GPU.</p>
+    <div class="code"><button type="button">Copy</button><pre><code>git clone https://github.com/agustinastie2/Http-engine.git
+cd Http-engine
+cargo build --release
+
+# the default model: Gemma 4 26B A4B (14.4 GB), streamed from Hugging Face
+./target/release/straw -p "Write a haiku about a straw sipping the ocean."</code></pre></div>
+    <div class="code"><button type="button">Copy</button><pre><code>./target/release/straw -h                          # flags + the list of supported models
+./target/release/straw URL_OR_PATH --check         # validate a model and print its cost per token</code></pre></div>
+    <p class="lead">The first token takes a while because the weights travel over the network. More connections (<code>--conns</code>),
+      a bigger <code>--mem</code> and an optional <code>--cache</code> make it faster. The README has six step-by-step tutorials.</p>
+  </section>
+
+  <section id="how">
+    <h2>How it works</h2>
+    <figure>
+      <img src="assets/pipeline.svg" alt="HTTP range requests feed a weight pipe that feeds one layer at a time" width="900" height="470">
+    </figure>
+    <div class="steps" style="margin-top:28px">
+      <div><h3>Layer-major</h3><p>A block of tokens goes through layer 0, then 1, and so on. Each weight tensor arrives in row-chunks, is multiplied against all tokens of the block, and is dropped. Each weight is fetched once per block, not once per token.</p></div>
+      <div><h3>Experts on demand</h3><p>In a mixture-of-experts layer the router runs first. Only the experts it picked (8 of 128, 6 of 384, 16 of 896) are fetched on a second pipe while the dense half computes.</p></div>
+      <div><h3>Flash-style attention</h3><p>One shared <code>attend()</code> streams K/V in blocks with an online softmax, so no score vector is ever materialised and the KV cache can live in files (<code>--state</code>).</p></div>
+      <div><h3>Safe-Rust kernels</h3><p>Q8_0, Q4_0, Q2_K, Q6_K, MXFP4, IQ4_NL, BF16/F16/F32, each checked against gguf-py's reference dequantizer.</p></div>
+    </div>
+    <figure>
+      <img src="assets/ram.svg" alt="Model size versus RAM actually used" width="900">
+    </figure>
+  </section>
+
+  <section id="models">
+    <h2>Supported models</h2>
+    <p class="lead">Sharded models are opened from the URL of their first shard; the siblings are found automatically.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Model (GGUF)</th><th class="n">Size</th><th class="n">Read / token</th><th>Status</th></tr></thead>
+      <tbody>
+        <tr><td><a href="https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-gguf">Gemma 4 26B A4B</a> (MoE) <span class="tag">default</span></td><td class="n">14.4 GB</td><td class="n">2.4 GB</td><td>matches llama.cpp, real runs</td></tr>
+        <tr><td><a href="https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf">Gemma 4 E2B</a></td><td class="n">3.4 GB</td><td class="n">1.4 GB</td><td>matches llama.cpp, real runs</td></tr>
+        <tr><td><a href="https://huggingface.co/ggml-org/DeepSeek-V4.1-Flash-1017-GGUF">DeepSeek V4.1 Flash 1017</a> (Q2_K, 6 shards)</td><td class="n">335 GB</td><td class="n">11.7 GB</td><td>tiny models match llama.cpp; real weights answer correctly</td></tr>
+        <tr><td><a href="https://huggingface.co/DevQuasar/moonshotai.Kimi-K3.1-Pro-GGUF">Kimi K3.1 Pro</a> (MXFP4_MOE, 33 shards)</td><td class="n">1.5 TB</td><td class="n">87 GB</td><td>tiny models match llama.cpp; real weights answer correctly, pure network, no disk</td></tr>
+      </tbody>
+    </table></div>
+    <figure>
+      <img src="assets/per-token.svg" alt="Share of each model read per decoded token" width="900">
+    </figure>
+  </section>
+
+  <section id="numbers">
+    <h2>Numbers</h2>
+    <p class="lead">Measured on a 4-core, 16 GB machine over a ~150 MB/s link.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Run</th><th>Output</th><th class="n">Traffic</th><th class="n">Time</th><th class="n">Peak RSS</th></tr></thead>
+      <tbody>
+        <tr><td>Kimi K3.1 Pro, &ldquo;Hello&rdquo; (1 token)</td><td>&ldquo; World&rdquo;</td><td class="n">87 GB</td><td class="n">8 min</td><td class="n">945 MB</td></tr>
+        <tr><td>Kimi K3.1 Pro, &ldquo;The capital of France is&rdquo; (+1 decoded)</td><td>&ldquo; Paris.&rdquo;</td><td class="n">248 GB</td><td class="n">24 min</td><td class="n">983 MB</td></tr>
+        <tr><td>DeepSeek V4.1 Flash, <code>--squeeze</code>, cache capped at 20 GB (lossy)</td><td>&ldquo;The capital of France is **Paris**.&rdquo;</td><td class="n">45 GB</td><td class="n">not recorded</td><td class="n">1.2 GB</td></tr>
+      </tbody>
+    </table></div>
+    <p class="lead" style="margin-top:14px">The Kimi runs used no cache, no state directory and no squeeze: nothing written to disk beyond a few MB of logs.</p>
+  </section>
+
+  <section id="add">
+    <h2>Add your own model</h2>
+    <p class="lead">Each architecture is one file under <code>src/models/</code> that implements the <code>Engine</code> trait, plus one line in the
+      <code>MODELS</code> registry. The engine picks it from the GGUF's <code>general.architecture</code>. The README walks through it, and
+      <code>tools/mktiny.py</code> builds random-weight GGUFs so you can compare logits against llama.cpp before touching real weights.</p>
+  </section>
+
+  <section id="honest">
+    <h2>Honest notes</h2>
+    <ul class="plain">
+      <li>It is slow: speed is link bandwidth divided by bytes per token.</li>
+      <li>Not implemented yet: speculative decoding, f16 KV cache, an expert-aware cache policy, interactive chat mode, SIMD-tuned kernels.</li>
+      <li>No numerical comparison with llama.cpp on the real Kimi weights; the tiny-model comparisons and real answers are the evidence.</li>
+      <li>Built and tested on Linux x86-64 only. straw's own code forbids <code>unsafe</code>; its dependencies (the TLS stack) do not.</li>
+    </ul>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    ☕ No GPUs were harmed in the making of this inference engine. Several network cables were mildly inconvenienced.<br>
+    <a href="https://github.com/agustinastie2/Http-engine">Source on GitHub</a>
+  </div>
+</footer>
+
+<script>
+  document.querySelectorAll('.code button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var t = b.parentElement.querySelector('code').innerText;
+      (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(function () {
+        b.textContent = 'Copied'; setTimeout(function () { b.textContent = 'Copy'; }, 1500);
+      }).catch(function () { b.textContent = 'Press Ctrl+C'; });
+    });
+  });
+  document.getElementById('theme').addEventListener('click', function () {
+    var r = document.documentElement, dark = matchMedia('(prefers-color-scheme: dark)').matches;
+    var cur = r.dataset.theme || (dark ? 'dark' : 'light');
+    r.dataset.theme = cur === 'dark' ? 'light' : 'dark';
+  });
+</script>
+</body>
+</html>

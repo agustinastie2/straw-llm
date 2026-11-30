@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Write a tiny random-weight GGUF for a supported architecture, with llama.cpp's exact tensor names
+and hparams, so straw can be checked against llama.cpp on a model that fits in a test.
+
+    mktiny.py deepseek41 OUT.gguf --gguf-py /path/to/llama.cpp/gguf-py
+
+The file holds F32 weights; run `llama-quantize` with --tensor-type overrides (see tools/README or
+the check scripts) to get the real Q8_0 / Q2_K / MXFP4 / IQ4_NL mix. Window, top-k and hash sizes
+are tiny on purpose so the sparse-attention, compressor and engram paths fire within a few tokens.
+"""
+import argparse, sys
+import numpy as np
+
+ap = argparse.ArgumentParser()
+ap.add_argument("arch", choices=["deepseek41", "kimi-k31"])
+ap.add_argument("out")
+ap.add_argument("--gguf-py", required=True)
+ap.add_argument("--seed", type=int, default=1)
+a = ap.parse_args()
+sys.path.insert(0, a.gguf_py)
+import gguf
+
+rng = np.random.default_rng(a.seed)
+SPECIAL = ["<bos>", "<eos>", "<pad>"]
+CHARS = [chr(c) for c in list(range(97, 123)) + list(range(65, 91)) + list(range(48, 58))]
+TOKENS = SPECIAL + CHARS
+V = len(TOKENS)
+
+
+def add_vocab(w, pre):
+    w.add_tokenizer_model("gpt2")
+    w.add_tokenizer_pre(pre)
+    w.add_token_list(TOKENS)
+    w.add_token_types([3, 3, 3] + [1] * len(CHARS))
+    w.add_token_merges(["Z Y"])
+    w.add_bos_token_id(0)
+    w.add_eos_token_id(1)
+    w.add_pad_token_id(2)
+    w.add_add_bos_token(False)
+
+
+def arr(w, key, vals, kind="u32"):
+    t = {"u32": gguf.GGUFValueType.UINT32, "u64": gguf.GGUFValueType.UINT64}[kind]
+    w.add_key_value(key, [int(v) for v in vals], gguf.GGUFValueType.ARRAY, sub_type=t)
+
+
+def mat(w, name, *ne, scale=None, kind="w"):
+    """ne is the GGUF (fastest-first) shape; numpy gets it reversed."""
+    shape = tuple(reversed(ne))
+    if kind == "ones":
+        x = np.ones(shape, dtype=np.float32)
+    elif kind == "zeros":
+        x = np.zeros(shape, dtype=np.float32)
+    else:
+        s = scale if scale is not None else 1.0 / np.sqrt(ne[0])
+        x = (rng.standard_normal(shape) * s).astype(np.float32)
+    w.add_tensor(name, x)
+
+
+def deepseek41():
+    d, nl, nh, hd, rd = 256, 6, 4, 64, 16
+    qlr, og, olr, win = 64, 2, 32, 4
+    ne, nu, ffe = 8, 2, 64
+    hc, sink_it = 4, 3
+    ix_h, ix_d, ix_k = 8, 32, 3  # many heads: with few, ReLU scores tie at exactly 0 and top-k order is ambiguous
+    ratios = [0, 0, 2, 2, 1, 1]
+    kv_src, ix_src, cand = [2, 4], [2, 4, 5], 4
+    eng_layers, ngram, eheads, ehd = [1, 3], 3, 2, 32
+    cols = (ngram - 1) * eheads
+    primes = [101, 103, 107, 109, 113, 127, 131, 137]
+    offs = np.concatenate([[0], np.cumsum(primes)[:-1]]).tolist()
+    mult = [int(x) for x in rng.integers(1_000_000, 90_000_000, size=len(eng_layers) * ngram)]
+    pad_id = 2
+    tmap = [int(i % 50) for i in range(V)]
+    mix = (2 + hc) * hc
+
+    w = gguf.GGUFWriter(a.out, "deepseek41")
+    p = "deepseek41."
+    w.add_name("tiny-deepseek41")
+    w.add_uint32(p + "block_count", nl)
+    w.add_uint32(p + "context_length", 4096)
+    w.add_uint32(p + "embedding_length", d)
+    w.add_uint32(p + "attention.head_count", nh)
+    w.add_uint32(p + "attention.head_count_kv", 1)
+    w.add_string(p + "rope.scaling.type", "yarn")
+    w.add_float32(p + "rope.scaling.factor", 4.0)
+    w.add_uint32(p + "rope.scaling.original_context_length", 64)
+    w.add_float32(p + "rope.scaling.yarn_beta_fast", 32.0)
+    w.add_float32(p + "rope.scaling.yarn_beta_slow", 1.0)
+    w.add_float32(p + "rope.freq_base", 10000.0)
+    w.add_float32(p + "attention.layer_norm_rms_epsilon", 1e-6)
+    w.add_uint32(p + "expert_count", ne)
+    w.add_uint32(p + "expert_used_count", nu)
+    w.add_uint32(p + "expert_gating_func", 4)
+    w.add_uint32(p + "attention.key_length", hd)
+    w.add_uint32(p + "attention.value_length", hd)
+    w.add_uint32(p + "rope.dimension_count", rd)
+    w.add_uint32(p + "attention.q_lora_rank", qlr)
+    w.add_uint32(p + "attention.sliding_window", win)
+    w.add_uint32(p + "expert_feed_forward_length", ffe)
+    w.add_uint32(p + "expert_shared_count", 1)
+    w.add_float32(p + "expert_weights_scale", 1.5)
+    w.add_bool(p + "expert_weights_norm", True)
+    w.add_array(p + "swiglu_clamp_exp", [10.0] * nl)
+    w.add_array(p + "swiglu_clamp_shexp", [10.0] * nl)
+    w.add_uint32(p + "attention.indexer.head_count", ix_h)
+    w.add_uint32(p + "attention.indexer.key_length", ix_d)
+    w.add_uint32(p + "attention.indexer.top_k", ix_k)
+    w.add_uint32(p + "attention.output_group_count", og)
+    w.add_uint32(p + "attention.output_lora_rank", olr)
+    arr(w, p + "attention.compress_ratios", ratios, "u32")
+    w.add_float32(p + "attention.compress_rope_freq_base", 160000.0)
+    w.add_uint32(p + "hyper_connection.count", hc)
+    w.add_uint32(p + "hyper_connection.sinkhorn_iterations", sink_it)
+    w.add_float32(p + "hyper_connection.epsilon", 1e-6)
+    w.add_uint32(p + "hash_layer_count", 0)
+    arr(w, p + "attention.kv_source_layers", kv_src, "u32")
+    arr(w, p + "attention.indexer.source_layers", ix_src, "u32")
+    w.add_int32(p + "attention.indexer.candidate_source_layer", cand)
+    w.add_uint32(p + "attention.indexer.candidate_top_k_blocks", 2)
+    w.add_uint32(p + "attention.indexer.candidate_block_size", 2)
+    arr(w, p + "ple.layers", eng_layers, "u32")
+    w.add_uint32(p + "ple.ngram_size", ngram)
+    w.add_uint32(p + "ple.heads_per_ngram", eheads)
+    w.add_uint32(p + "embedding_length_per_layer_input", ehd)
+    arr(w, p + "ple.layer_multipliers", mult, "u64")
+    arr(w, p + "ple.head_offsets", offs, "u64")
+    arr(w, p + "ple.head_vocab_sizes", primes, "u64")
+    w.add_uint32(p + "engram.pad_token_id", pad_id)
+    arr(w, p + "engram.token_map", tmap, "u32")
+    add_vocab(w, "joyai-llm")
+
+    mat(w, "token_embd.weight", d, V, scale=1.0)
+    mat(w, "output_norm.weight", d, kind="ones")
+    mat(w, "output.weight", d, V)
+    nrows = max(o + q for o, q in zip(offs, primes))
+    mat(w, "per_layer_token_embd.weight", ehd, nrows, scale=1.0)
+    for i in range(nl):
+        b = f"blk.{i}."
+        mat(w, b + "attn_norm.weight", d, kind="ones")
+        mat(w, b + "attn_sinks.weight", nh, scale=0.5)
+        mat(w, b + "attn_q_a.weight", d, qlr)
+        mat(w, b + "attn_q_a_norm.weight", qlr, kind="ones")
+        mat(w, b + "attn_q_b.weight", qlr, nh * hd)
+        mat(w, b + "attn_kv.weight", d, hd)
+        mat(w, b + "attn_kv_a_norm.weight", hd, kind="ones")
+        mat(w, b + "attn_output_a.weight", nh * hd // og, olr, og)
+        mat(w, b + "attn_output_b.weight", og * olr, d)
+        for pre in ("hc_attn", "hc_ffn"):
+            mat(w, b + pre + "_fn.weight", hc * d, mix, scale=0.05)
+            mat(w, b + pre + "_base.weight", mix, scale=0.5)
+            mat(w, b + pre + "_scale.weight", 3, scale=0.5)
+            # keep the scales positive and away from zero so the mixes actually vary
+        if i in kv_src:
+            mat(w, b + "attn_compressor_kv.weight", d, hd)
+            mat(w, b + "attn_compressor_norm.weight", hd, kind="ones")
+            if ratios[i] > 1:
+                mat(w, b + "attn_compressor_gate.weight", d, hd)
+            mat(w, b + "indexer.attn_k.weight", hd, ix_d)
+            mat(w, b + "indexer.k_norm.weight", ix_d, kind="ones")
+        if i in ix_src:
+            mat(w, b + "indexer.attn_q_b.weight", qlr, ix_h * ix_d)
+            mat(w, b + "indexer.proj.weight", d, ix_h)
+        if i in eng_layers:
+            mat(w, b + "engram_kv.weight", cols * ehd, d * (hc + 1))
+            mat(w, b + "engram_gate.weight", d, hc, scale=1.0)
+        mat(w, b + "ffn_gate_inp.weight", d, ne, scale=1.0)
+        mat(w, b + "exp_probs_b.bias", ne, scale=0.3)
+        mat(w, b + "ffn_norm.weight", d, kind="ones")
+        mat(w, b + "ffn_gate_exps.weight", d, ffe, ne)
+        mat(w, b + "ffn_down_exps.weight", ffe, d, ne)
+        mat(w, b + "ffn_up_exps.weight", d, ffe, ne)
+        mat(w, b + "ffn_gate_shexp.weight", d, ffe)
+        mat(w, b + "ffn_down_shexp.weight", ffe, d)
+        mat(w, b + "ffn_up_shexp.weight", d, ffe)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def kimi_k31():
+    d, nl, nh = 128, 6, 4
+    khd, conv = 32, 4                      # KDA: head dim, causal conv kernel
+    di = nh * khd
+    qlr, kvr, hk, hv, rd = 64, 64, 48, 32, 16   # MLA: q/kv latent ranks, head dims, rope part (unused: nope MLA)
+    nope = hk - rd
+    ff, ne, nu, ffe, lat, nsh, lead = 128, 8, 2, 64, 64, 1, 1
+    ix_h, ix_d, ix_k = 8, 32, 4
+    res = 2
+    is_kda = [True, True, True, False, True, False]
+    w = gguf.GGUFWriter(a.out, "kimi-k31")
+    p = "kimi-k31."
+    w.add_name("tiny-kimi-k31")
+    w.add_uint32(p + "block_count", nl)
+    w.add_uint32(p + "context_length", 4096)
+    w.add_uint32(p + "embedding_length", d)
+    w.add_uint32(p + "feed_forward_length", ff)
+    w.add_uint32(p + "attention.head_count", nh)
+    arr(w, p + "attention.head_count_kv", [0 if k else 1 for k in is_kda])
+    w.add_float32(p + "attention.layer_norm_rms_epsilon", 1e-5)
+    w.add_uint32(p + "expert_count", ne)
+    w.add_uint32(p + "expert_used_count", nu)
+    w.add_uint32(p + "expert_group_used_count", 1)
+    w.add_uint32(p + "expert_gating_func", 2)
+    w.add_uint32(p + "vocab_size", V)
+    w.add_uint32(p + "ssm.conv_kernel", conv)
+    w.add_uint32(p + "kda.head_dim", khd)
+    w.add_float32(p + "kda.gate_lower_bound", -5.0)
+    w.add_uint32(p + "attention.q_lora_rank", qlr)
+    w.add_uint32(p + "attention.kv_lora_rank", kvr)
+    w.add_uint32(p + "rope.dimension_count", rd)
+    w.add_uint32(p + "attention.key_length", kvr + rd)
+    w.add_uint32(p + "attention.value_length", kvr)
+    w.add_uint32(p + "attention.key_length_mla", hk)
+    w.add_uint32(p + "attention.value_length_mla", hv)
+    w.add_uint32(p + "expert_feed_forward_length", ffe)
+    w.add_uint32(p + "expert_shared_count", nsh)
+    w.add_uint32(p + "leading_dense_block_count", lead)
+    w.add_float32(p + "expert_weights_scale", 1.0)
+    w.add_bool(p + "expert_weights_norm", True)
+    w.add_uint32(p + "expert_latent_length", lat)
+    w.add_float32(p + "activation.situ_beta", 4.0)
+    w.add_float32(p + "activation.situ_linear_beta", 25.0)
+    w.add_uint32(p + "attn_res.block_size", res)
+    w.add_uint32(p + "attention.indexer.head_count", ix_h)
+    w.add_uint32(p + "attention.indexer.key_length", ix_d)
+    w.add_uint32(p + "attention.indexer.top_k", ix_k)
+    add_vocab(w, "kimi-k2")
+
+    mat(w, "token_embd.weight", d, V, scale=1.0)
+    mat(w, "output_norm.weight", d, kind="ones")
+    mat(w, "output.weight", d, V)
+    mat(w, "output_res_score.weight", d, scale=1.0)
+    for i in range(nl):
+        b = f"blk.{i}."
+        mat(w, b + "attn_norm.weight", d, kind="ones")
+        mat(w, b + "ffn_norm.weight", d, kind="ones")
+        mat(w, b + "attn_res_score.weight", d, scale=1.0)
+        mat(w, b + "ffn_res_score.weight", d, scale=1.0)
+        if is_kda[i]:
+            for n in ("q", "k", "v"):
+                mat(w, b + f"attn_{n}.weight", d, di)
+                mat(w, b + f"ssm_conv1d_{n}.weight", conv, 1, di, scale=0.5)
+            mat(w, b + "ssm_f_a.weight", d, khd)
+            mat(w, b + "ssm_f_b.weight", khd, di)
+            mat(w, b + "ssm_beta.weight", d, nh)
+            w.add_tensor(b + "ssm_a", -np.exp(rng.normal(0.0, 0.5, size=(nh,))).astype(np.float32))
+            mat(w, b + "ssm_dt.bias", di, scale=0.5)
+            mat(w, b + "ssm_g.weight", d, di)
+            mat(w, b + "ssm_norm.weight", khd, kind="ones")
+            mat(w, b + "attn_output.weight", di, d)
+        else:
+            mat(w, b + "attn_q_a_norm.weight", qlr, kind="ones")
+            mat(w, b + "attn_kv_a_norm.weight", kvr, kind="ones")
+            mat(w, b + "attn_q_a.weight", d, qlr)
+            mat(w, b + "attn_q_b.weight", qlr, nh * hk)
+            mat(w, b + "attn_kv_a_mqa.weight", d, kvr + rd)
+            mat(w, b + "attn_k_b.weight", nope, kvr, nh)
+            mat(w, b + "attn_v_b.weight", kvr, hv, nh)
+            mat(w, b + "attn_gate.weight", d, nh * hv)
+            mat(w, b + "indexer.attn_q_b.weight", qlr, ix_h * ix_d)
+            mat(w, b + "indexer.attn_k.weight", d, ix_d)
+            mat(w, b + "indexer.k_norm.weight", ix_d, kind="ones")
+            mat(w, b + "indexer.k_norm.bias", ix_d, scale=0.1)
+            mat(w, b + "indexer.proj.weight", d, ix_h, scale=1.0)
+            mat(w, b + "attn_output.weight", nh * hv, d)
+        if i < lead:
+            mat(w, b + "ffn_gate.weight", d, ff)
+            mat(w, b + "ffn_down.weight", ff, d)
+            mat(w, b + "ffn_up.weight", d, ff)
+        else:
+            mat(w, b + "ffn_gate_inp.weight", d, ne, scale=1.0)
+            mat(w, b + "exp_probs_b.bias", ne, scale=0.3)
+            mat(w, b + "ffn_gate_exps.weight", lat, ffe, ne)
+            mat(w, b + "ffn_down_exps.weight", ffe, lat, ne)
+            mat(w, b + "ffn_up_exps.weight", lat, ffe, ne)
+            mat(w, b + "ffn_routed_down.weight", d, lat)
+            mat(w, b + "ffn_routed_up.weight", lat, d)
+            mat(w, b + "ffn_routed_norm.weight", lat, kind="ones")
+            mat(w, b + "ffn_gate_shexp.weight", d, ffe * nsh)
+            mat(w, b + "ffn_down_shexp.weight", ffe * nsh, d)
+            mat(w, b + "ffn_up_shexp.weight", d, ffe * nsh)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+{"deepseek41": deepseek41, "kimi-k31": kimi_k31}[a.arch]()
+print("wrote", a.out)

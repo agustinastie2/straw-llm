@@ -11,7 +11,7 @@
 ![rust](https://img.shields.io/badge/rust-2024_edition-orange?logo=rust&logoColor=white)
 ![unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)
 ![cpu](https://img.shields.io/badge/CPU-only-blue)
-![tests](https://img.shields.io/badge/tests-27_passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-53_passing-brightgreen)
 ![models](https://img.shields.io/badge/models-Gemma_4_·_DeepSeek_V4.1_·_Kimi_K3.1-8b5cf6)
 ![status](https://img.shields.io/badge/status-experimental-yellow)
 
@@ -65,6 +65,7 @@ fetches **only the experts the router picked**.
   - [4. Skip the tokenizer](#4-skip-the-tokenizer)
   - [5. Check a model against llama.cpp](#5-check-a-model-against-llamacpp)
   - [6. Add your own model](#6-add-your-own-model)
+  - [7. Serve an OpenAI-compatible API](#7-serve-an-openai-compatible-api)
 - [Supported models](#-supported-models)
 - [How it works](#-how-it-works)
 - [CLI reference](#-cli-reference)
@@ -170,6 +171,7 @@ Nothing below is required. Each option trades something for speed:
 | fewer bytes for Q8_0-heavy models | `--squeeze` | **lossy**: Q8_0 weights are served as Q4_0 (Kimi's dense part: 61 GB → ~33 GB) |
 | bigger prompt blocks (fewer refetches) | `--mem 2G` | RAM: more tokens share one weight fetch |
 | KV cache / recurrent state out of RAM | `--state ./state` | disk; only the running layer's state is resident |
+| a 4x smaller KV cache (long contexts) | `--kv q8` | **lossy**; the default `--kv f16` is already half of f32, `--kv f32` is exact |
 
 Measured effect of connections (Gemma E2B, one 1.4 GB pass over the same link): **1 connection ≈ 177 s, 12 connections ≈ 25 s.**
 Measured effect of the cache (Gemma 26B): a rerun fetched **0 MB** and ran at ~1 token/s.
@@ -235,7 +237,8 @@ A model is **one file plus one line**.
 
 1. Create `src/models/<name>.rs` exporting `pub const ENTRY: Entry` (the `general.architecture` string, a chat
    template function, end-of-turn ids, a `load` function) and implement the `Engine` trait:
-   `pass(tokens, want_logits)`, `block()`, `stats()`, `check()`.
+   `pass(tokens, want_logits)`, `pos()`, `reset()`, `block()`, `stats()`, `check()`. The chat template takes the whole
+   conversation (`&[Msg]`), not just one prompt.
 2. Register it in `MODELS` in `src/models/mod.rs`.
 3. Reuse the shared pieces in `models/mod.rs`: `mm` / `mm_groups` (streamed matmul), `attend` / `attend_parts`
    (flash-style attention), `kv_store` (RAM or disk), `rms`, `rope`, `sigmoid`, `softplus`, plus the `Pipe`
@@ -243,6 +246,59 @@ A model is **one file plus one line**.
 4. Validate with [tutorial 5](#5-check-a-model-against-llamacpp): add the architecture to `tools/mktiny.py`.
 
 New quant types go in `quant.rs` (`block()` in `gguf.rs` knows their sizes); tokenizers in `tok.rs`.
+
+### 7. Serve an OpenAI-compatible API
+
+```bash
+./target/release/straw $E2B --serve                      # http://127.0.0.1:8080/v1
+./target/release/straw $E2B --serve --port 9000 --api-key s3cret --ctx 8192
+```
+
+Anything that speaks the OpenAI API can use it: `POST /v1/chat/completions` and `POST /v1/completions` (both with
+`"stream": true`), `GET /v1/models`, `GET /health`.
+
+```bash
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Write a haiku about a straw."}],
+  "max_tokens": 60, "stream": true }'
+```
+
+```python
+from openai import OpenAI
+c = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="s3cret")
+r = c.chat.completions.create(model="straw", messages=[{"role": "user", "content": "Hi!"}], max_tokens=40)
+print(r.choices[0].message.content, r.usage.prompt_tokens_details.cached_tokens)
+```
+
+**The context survives between requests.** The server remembers every token it has run. When the next request
+starts with exactly that history (a chat client resending the conversation plus its new message), only the *new*
+tokens are prefilled, so the weights are not streamed again for text the model has already seen. `usage.prompt_tokens_details.cached_tokens`
+tells you how many tokens were reused. Measured on Gemma 4 E2B: turn 2 reused 30 of 45 prompt tokens, turn 3 reused 52 of 71.
+A request that does not continue the context simply starts over (a *different* conversation, an edited
+history, or text cut by a `stop` string); the sliding-window caches and the recurrent state cannot be rewound.
+
+| request field | support |
+|---|---|
+| `messages` (`system`, `user`, `assistant`; text, or an array of `text` parts) | yes |
+| `stream`, `stream_options.include_usage` | yes (Server-Sent Events, `data: [DONE]`) |
+| `max_tokens` / `max_completion_tokens`, `stop` (up to 4), `seed` | yes |
+| `temperature` (0 = greedy), `top_p`, `top_k` (extension) | yes; omitted fields fall back to `--temp`, `--topk` |
+| `n` > 1, `tools`, images, `logprobs` | rejected with a 400 |
+
+| flag | meaning |
+|---|---|
+| `--serve` | run the server instead of answering one prompt |
+| `--host H` / `--port P` | listen address (default `127.0.0.1:8080`; straw warns if you bind elsewhere without a key) |
+| `--api-key KEY` | require `Authorization: Bearer KEY` on `/v1/*` (or set `STRAW_API_KEY`) |
+| `--ctx N` | most tokens (prompt + reply) a conversation may hold, default 4096; longer prompts get `context_length_exceeded` |
+| `--queue N` | requests allowed to wait for the model, default 8; more get `503` |
+| `--model-name NAME`, `--max-body SIZE` | id reported by the API; largest request body (default 4M) |
+
+Limits worth knowing: there is **one model context**, so requests run one at a time (a client that disconnects
+cancels its generation and frees the model) and two conversations taking turns will not share the cache. The
+server uses plain HTTP on `std::net`: put a reverse proxy in front of it for TLS. Multi-turn chat templates for
+Gemma are built from its single-turn format; DeepSeek's and Kimi's follow the same pattern but only their
+single-turn forms were verified against real weights.
 
 ## 🧠 Supported models
 
@@ -280,7 +336,12 @@ stops with a clear "unsupported ggml type" message rather than guessing.
 - **Flash-style attention.** One shared `attend()` streams K/V through in blocks with an online softmax (running
   max and sum), so no score vector is ever materialised and the KV cache can live on disk (`--state`). It handles
   grouped-query attention, sliding windows, attention sinks, indexer-selected sparse cells, distinct K/V widths
-  (absorbed MLA) and several caches folded into one softmax.
+  (absorbed MLA) and several caches folded into one softmax. Long contexts are cut into fixed blocks that worker
+  threads read, decode and attend to independently (split-K); the partial softmaxes are merged in block order, so the
+  result does not depend on the thread count.
+- **KV precision.** Cached K/V rows are stored as f16 by default (`--kv f16`, half the memory of f32), or Q8
+  blocks (`--kv q8`, about a quarter) or exact f32 (`--kv f32`). RAM and disk stores share one codec and return
+  bit-identical values; rows are decoded to f32 once per block and shared by every head of a KV group.
 - **State on disk.** With `--state DIR`, KV caches and Kimi's recurrent KDA state are files; only the running
   layer's state is in RAM.
 - **Kernels.** Q8_0, Q4_0, Q2_K, Q6_K, MXFP4, IQ4_NL, BF16/F16/F32 in safe Rust, row-parallel with
@@ -307,18 +368,20 @@ straw [SOURCE] [-p PROMPT | --ids 2,105,...] [options]
 | `--raw` | don't apply the chat template |
 | `--ids LIST` | comma-separated token ids instead of text (no tokenizer loaded; prints ids) |
 | `-n N` | max new tokens (default 64) |
-| `--temp T` / `--topk K` / `--seed S` | sampling (default: greedy; `--topk` 64) |
+| `--temp T` / `--topk K` / `--topp P` / `--seed S` | sampling (default: greedy; `--topk` 64; `--topp` 1 = off) |
 | `--mem SIZE` | working-memory budget: `4M`, `256M` (default), `2G` |
 | `--conns N` | parallel range requests (default 8) |
 | `--threads N` | compute threads (default: all cores) |
 | `--cache FILE` | keep fetched ranges in a sparse local file, reused across runs |
 | `--cache-max SIZE` | stop adding to `--cache` once it holds this many bytes |
 | `--squeeze` | **lossy**: serve every large Q8_0 weight as Q4_0 (use with `--cache`) |
+| `--kv TYPE` | KV cache precision: `f16` (default), `f32` (exact), `q8` (smallest, lossy) |
 | `--state DIR` | keep KV caches and recurrent state in files instead of RAM |
 | `--check` | validate the model's tensors and print the cost per decoded token, then exit |
 | `--encode` | print the prompt's token ids and exit |
 | `--top K` | debug: print the K best next tokens with logits, then exit |
 | `--logits FILE` | write the last prompt token's logits (f32 little-endian) and exit |
+| `--serve` | OpenAI-compatible HTTP server (`--host`, `--port`, `--api-key`, `--ctx`, `--queue`, `--model-name`, `--max-body`: see [tutorial 7](#7-serve-an-openai-compatible-api)) |
 
 **Environment:** `HF_TOKEN` (Bearer token, sent only to the original host, for gated repos) ·
 `SSL_CERT_FILE` (CA bundle for HTTPS, e.g. behind a corporate proxy) · `HTTPS_PROXY` (honoured).
@@ -376,8 +439,8 @@ Measured on a 4-core, 16 GB machine with ~57 GB of free disk, over a ~150 MB/s l
 | DeepSeek V4.1 Flash (Q2_K) | 11.7 GB | 2 min |
 | Kimi K3.1 Pro (MXFP4_MOE) | 87 GB | 15 min |
 
-Not counted in `--mem`: the KV cache (f32; 440 KB/token on the 26B; sliding layers cap at their window), unless you
-use `--state`; and the tokenizer (~130 MB, skipped with `--ids`).
+Not counted in `--mem`: the KV cache (f16 by default, so about 220 KB/token on the 26B, or 440 KB with `--kv f32`; sliding layers
+cap at their window), unless you use `--state`; and the tokenizer (~130 MB, skipped with `--ids`).
 
 > ☕ *It's not slow. It's artisanal.*
 
@@ -386,6 +449,20 @@ use `--state`; and the tokenizer (~130 MB, skipped with `--ids`).
 - **Tiny random-weight models vs llama.cpp.** On F32 weights straw matches llama.cpp's logits to **≤0.06% of range
   (cosine 1.000000)** over 9 prompts for DeepSeek and 7 for Kimi. Results are bit-identical for any block size and with
   state in RAM or on disk.
+- **KV cache precision.** Logits against the same model with an f32 cache, as a share of the logit range (tiny random
+  models, `--logits`, a 70-token prompt): **f16 0.02% (DeepSeek), 0.003% (Kimi)**; q8 4.5% and 0.19%. On real
+  Gemma 4 E2B, f32, f16 and q8 all print the identical 53-token greedy answer; distribution shift (KL against the
+  previous release) is 2.2e-5 nats for f32, 2.7e-5 for f16 and 4.5e-5 for q8. So **f16 costs about as much as the
+  float reordering below, q8 costs visibly more** (4.5% on the tiny DeepSeek model), which is why it is opt-in.
+- **Attention rewrite.** The new attention (8-lane dot, split-K merge) changes the order of float additions. With the
+  old summation order restored it reproduces the previous release's logits **byte for byte** on Gemma E2B; with the new
+  order, `--kv f32` agrees with the previous release to within 4e-6 (absolute logits) on the tiny models, and to 1.3% of the logit range
+  (max over a 262k vocabulary, KL 2.2e-5 nats, same argmax and same text) on real Gemma, because the int8 activation
+  quantisation turns any rounding difference into a small, harmless shift. The llama.cpp comparison above was run
+  before this change.
+- **Server.** Checked with the official `openai` Python client (chat, streaming with usage, completions with `stop`,
+  typed errors) against tiny DeepSeek and Kimi models and a real Gemma 4 E2B; a resent conversation gives the same
+  tokens as the same text sent fresh, with and without `--state`.
 - **Tokenizers.** Byte-level BPE with the `joyai-llm` and `kimi-k2` pre-tokenizers, using llama.cpp's own Unicode
   tables: **38/38** identical to `llama-tokenize` on a multilingual stress set, for the *real* DeepSeek and Kimi
   vocabularies, special tokens included.
@@ -451,7 +528,7 @@ the identical file, which is how the ports are verified.
 <details>
 <summary><b>Is there a chat / REPL mode?</b></summary>
 
-Not yet. One prompt in, one reply out. Each prompt is a fresh context.
+There is no terminal REPL, but `--serve` ([tutorial 7](#7-serve-an-openai-compatible-api)) keeps one context across requests and speaks the OpenAI API, so any OpenAI-compatible chat UI works. `-p` is still one prompt in, one reply out.
 </details>
 
 <details>
@@ -519,19 +596,21 @@ Hugging Face hands out signed CDN links. straw re-resolves them and retries with
 **Not implemented yet** (an honest list):
 
 - [ ] Speculative decoding from prompt-lookup drafts (needs exact rollback of recurrent state)
-- [ ] f16 KV cache
 - [ ] An expert-aware cache policy (pin the dense weights, LRU the experts)
-- [ ] Interactive chat mode with a persistent context
+- [ ] Several conversation slots (and batching their tokens through one weight stream) in the server
+- [ ] Tool calling, images and `n > 1` in the server
 - [ ] More architectures (the registry makes each one a file; see [tutorial 6](#6-add-your-own-model))
-- [ ] SIMD-tuned kernels (today they are portable safe Rust that the compiler vectorises)
+- [ ] SIMD-tuned weight kernels (the attention dot is already written for the vectoriser; the matmuls are portable safe Rust)
 
 **Done:** layer-major streaming · on-demand experts · flash-style attention · split GGUF · Q8_0/Q4_0/Q2_K/Q6_K/MXFP4/IQ4_NL/BF16
-kernels · exact tokenizers · disk-backed KV and recurrent state · capped cache · squeeze · three model families.
+kernels · exact tokenizers · disk-backed KV and recurrent state · capped cache · squeeze · three model families · f16/q8 KV cache ·
+split-K threaded attention · OpenAI-compatible server with context reuse.
 
 ## 🤝 Contributing
 
 ```bash
-cargo test --release            # 27 tests: kernels vs gguf-py goldens, GGUF/shard parsing, pipe, cache, tokenizers, attention
+cargo test --release            # 53 tests: kernels vs gguf-py goldens, GGUF/shard parsing, pipe, cache, tokenizers, attention, KV codecs, JSON, sampler, session, server
+cargo test --release -- --ignored --nocapture bench_attention   # attention timings (f32/f16/q8, 1 vs N threads)
 python3 tools/mkassets.py       # regenerate the README images in assets/
 ```
 
@@ -545,7 +624,11 @@ src/main.rs            CLI
 src/gguf.rs            GGUF parser; HTTP / file / split-shard / cache / squeeze sources; the weight pipe
 src/quant.rs           kernels (dot products, dequantization, requantization)
 src/tok.rs, unicode.rs tokenizers and llama.cpp's Unicode category tables
-src/models/mod.rs      model registry, KV stores, flash-style attention, shared helpers
+src/models/mod.rs      model registry, split-K flash-style attention, shared helpers
+src/models/kv.rs       KV stores (RAM / disk) and the f32 / f16 / q8 row codec
+src/session.rs         one reusable context: prefix reuse, stop strings, cancellation
+src/server.rs, json.rs OpenAI-compatible HTTP server (std::net) and its JSON parser
+src/sampler.rs         greedy / temperature / top-k / top-p sampling
 src/models/*.rs        gemma4 · deepseek41 · kimi_k31
 tools/mktiny.py        tiny test-model generator       tools/mkassets.py   README images
 ```

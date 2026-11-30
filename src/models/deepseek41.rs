@@ -4,7 +4,7 @@
 //! low-rank q and a grouped low-rank output; a sliding window of raw KV plus top-k *compressed* KV
 //! rows picked by an indexer; sqrt-softplus routed MoE with one shared expert; n-gram "engram"
 //! lookups written into the stream. Only the experts a block routes to are ever fetched.
-use super::{Attn, Engine, Entry, KvStore, Opts, Sel, Stats, attend_parts, kv_store, mm, rms, rope_pairs, sigmoid, softplus};
+use super::{Attn, Engine, Entry, KvStore, Msg, Opts, Sel, Stats, attend_parts, kv_store, mm, rms, rope_pairs, sigmoid, softplus};
 use crate::gguf::{Gguf, Job, Pipe, R, Source, par_read};
 use crate::quant::{Acts, dequant_row, matmul};
 use std::collections::{BTreeMap, HashMap};
@@ -14,10 +14,26 @@ use std::time::Duration;
 pub const ENTRY: Entry = Entry {
     arch: "deepseek41",
     about: "DeepSeek V4.1 Flash (384 experts, hyper-connections, compressed sparse attention, engram)",
-    chat: |p| format!("<｜begin▁of▁sentence｜><｜User｜>{}<｜Assistant｜></think>", p.trim()),
+    chat,
     eos: &[1],
     load,
 };
+
+/// `<｜begin▁of▁sentence｜>[system]<｜User｜>…<｜Assistant｜></think>…<｜end▁of▁sentence｜>…` (non-thinking mode).
+/// The single-turn form is verified; earlier assistant turns follow the same pattern and are best-effort.
+fn chat(msgs: &[Msg]) -> String {
+    let mut out = String::from("<｜begin▁of▁sentence｜>");
+    let sys: Vec<&str> = msgs.iter().filter(|m| matches!(m.role.as_str(), "system" | "developer")).map(|m| m.content.trim()).collect();
+    out.push_str(&sys.join("\n\n"));
+    for m in msgs.iter().filter(|m| !matches!(m.role.as_str(), "system" | "developer")) {
+        match m.role.as_str() {
+            "assistant" => out.push_str(&format!("<｜Assistant｜></think>{}<｜end▁of▁sentence｜>", m.content.trim())),
+            _ => out.push_str(&format!("<｜User｜>{}", m.content.trim())),
+        }
+    }
+    out.push_str("<｜Assistant｜></think>");
+    out
+}
 
 fn load<'a>(src: &'a dyn Source, g: &'a Gguf, o: Opts) -> R<Box<dyn Engine + 'a>> {
     Ok(Box::new(Model::load(src, g, o)?))
@@ -629,7 +645,7 @@ impl<'a> Model<'a> {
 
         // attention proper: one latent KV head (K = V), per-head sink, scale hd^-0.5
         let sinks = self.nrm(&p("attn_sinks"))?.to_vec();
-        let at = Attn { nh, nkv: 1, hk: hd, hv: hd, scale: (hd as f32).powf(-0.5), sinks: Some(&sinks), block: ((self.o.mem / 16) / (hd * 8)).clamp(16, 1024) };
+        let at = Attn { nh, nkv: 1, hk: hd, hv: hd, scale: (hd as f32).powf(-0.5), sinks: Some(&sinks), block: ((self.o.mem / 16) / (hd * 8)).clamp(16, 1024), threads: self.o.threads };
         let mut o = vec![0f32; b * nh * hd];
         let ks = c.kv_src[l];
         for i in 0..b {
@@ -742,6 +758,23 @@ struct Shared {
 impl Engine for Model<'_> {
     fn pass(&mut self, toks: &[u32], logits: bool) -> R<Option<Vec<f32>>> {
         self.run(toks, logits)
+    }
+    fn pos(&self) -> usize {
+        self.pos
+    }
+    fn reset(&mut self) -> R<()> {
+        self.win.iter_mut().try_for_each(|k| k.clear())?;
+        for st in self.comp.iter_mut().chain(self.ik.iter_mut()).flatten() {
+            st.clear()?;
+        }
+        for (l, st) in self.cstate.iter_mut().enumerate() {
+            if st.is_some() {
+                *st = Some((vec![0f32; self.c.ratios[l] * self.c.hd], vec![0f32; self.c.ratios[l] * self.c.hd]));
+            }
+        }
+        self.hist.clear();
+        self.pos = 0;
+        Ok(())
     }
     fn block(&self) -> usize {
         self.max_tokens()

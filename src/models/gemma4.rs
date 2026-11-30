@@ -3,7 +3,7 @@
 //! The pass is layer-major over a block of tokens: for every layer the weights stream through a
 //! `Pipe`, are used for the whole block, and are dropped; only the hidden states and KV stay.
 //! For MoE layers only the experts the block actually routes to are ever fetched.
-use super::{Attn, Engine, Entry, KvStore, Opts, Sel, Stats, attend, gelu, kv_store, mm, rms, rope};
+use super::{Attn, Engine, Entry, KvStore, Msg, Opts, Sel, Stats, attend, gelu, kv_store, mm, rms, rope};
 use crate::gguf::{Gguf, Job, Pipe, R, Source, par_read};
 use crate::quant::{Acts, dequant_q6k};
 use std::collections::{BTreeMap, HashMap};
@@ -13,10 +13,33 @@ use std::time::Duration;
 pub const ENTRY: Entry = Entry {
     arch: "gemma4",
     about: "Gemma 4 (E2B and the 26B A4B MoE)",
-    chat: |p| format!("<|turn>user\n{}<turn|>\n<|turn>model\n", p.trim()),
+    chat,
     eos: &[1, 106],
     load,
 };
+
+/// `<|turn>user\n…<turn|>\n<|turn>model\n…`; a system prompt is folded into the first user turn.
+fn chat(msgs: &[Msg]) -> String {
+    let (mut out, mut sys) = (String::new(), String::new());
+    for m in msgs {
+        if matches!(m.role.as_str(), "system" | "developer") {
+            sys.push_str(m.content.trim());
+            sys.push_str("\n\n");
+            continue;
+        }
+        let role = if m.role == "assistant" { "model" } else { "user" };
+        out.push_str(&format!("<|turn>{role}\n"));
+        if role == "user" {
+            out.push_str(&std::mem::take(&mut sys));
+        }
+        out.push_str(&format!("{}<turn|>\n", m.content.trim()));
+    }
+    if !sys.is_empty() {
+        out.push_str(&format!("<|turn>user\n{}<turn|>\n", sys.trim_end()));
+    }
+    out.push_str("<|turn>model\n");
+    out
+}
 
 fn load<'a>(src: &'a dyn Source, g: &'a Gguf, o: Opts) -> R<Box<dyn Engine + 'a>> {
     Ok(Box::new(Model::load(src, g, o)?))
@@ -321,7 +344,7 @@ impl<'a> Model<'a> {
         };
         // flash-style attention over this layer's (possibly disk-backed) cache
         let nkv = self.nkv[srcl];
-        let at = Attn { nh, nkv, hk: hd, hv: hd, scale: 1.0, sinks: None, block: ((self.o.mem / 16) / (nkv * hd * 8)).clamp(16, 1024) };
+        let at = Attn { nh, nkv, hk: hd, hv: hd, scale: 1.0, sinks: None, block: ((self.o.mem / 16) / (nkv * hd * 8)).clamp(16, 1024), threads: self.o.threads };
         let kv = &*self.kv[srcl];
         let mut ctx = vec![0f32; b * nh * hd];
         for i in 0..b {
@@ -416,6 +439,14 @@ impl<'a> Model<'a> {
 impl Engine for Model<'_> {
     fn pass(&mut self, toks: &[u32], logits: bool) -> R<Option<Vec<f32>>> {
         self.run(toks, logits)
+    }
+    fn pos(&self) -> usize {
+        self.pos
+    }
+    fn reset(&mut self) -> R<()> {
+        self.kv.iter_mut().try_for_each(|k| k.clear())?;
+        self.pos = 0;
+        Ok(())
     }
     fn block(&self) -> usize {
         self.max_tokens()

@@ -5,7 +5,7 @@
 //! with no RoPE at all, restricted to the top-k cells a lightning indexer picks. A cross-layer
 //! residual stack mixes banked layer inputs by softmax scores, and the feed-forward is a latent MoE
 //! (experts run in a smaller space, SiTU activation) plus shared experts.
-use super::{Attn, Engine, Entry, KvStore, Opts, Sel, Stats, attend_parts, kv_store, mm, mm_groups, raw_f32, rms, sigmoid, softplus};
+use super::{Attn, Engine, Entry, KvStore, Msg, Opts, Sel, Stats, attend_parts, kv_store, mm, mm_groups, raw_f32, rms, sigmoid, softplus};
 use crate::gguf::{Gguf, Job, Pipe, R, Source, par_read};
 use crate::quant::{Acts, dequant_row};
 use std::collections::{BTreeMap, HashMap};
@@ -15,10 +15,26 @@ use std::time::Duration;
 pub const ENTRY: Entry = Entry {
     arch: "kimi-k31",
     about: "Kimi K3.1 Pro (2.8T MoE: KDA linear attention, nope-MLA + DSA, latent experts)",
-    chat: |p| format!("<|open|>message role=\"user\"<|sep|>{}<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>", p.trim()),
+    chat,
     eos: &[163586],
     load,
 };
+
+/// One `message` per turn. The single-turn form is verified; earlier assistant turns (which carry their
+/// reply inside a `response` block) follow the same pattern and are best-effort.
+fn chat(msgs: &[Msg]) -> String {
+    let mut out = String::new();
+    for m in msgs {
+        let c = m.content.trim();
+        out.push_str(&match m.role.as_str() {
+            "system" | "developer" => format!("<|open|>message role=\"system\"<|sep|>{c}<|close|>message<|sep|><|end_of_msg|>"),
+            "assistant" => format!("<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>{c}<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>"),
+            _ => format!("<|open|>message role=\"user\"<|sep|>{c}<|close|>message<|sep|><|end_of_msg|>"),
+        });
+    }
+    out.push_str("<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>");
+    out
+}
 
 fn load<'a>(src: &'a dyn Source, g: &'a Gguf, o: Opts) -> R<Box<dyn Engine + 'a>> {
     Ok(Box::new(Model::load(src, g, o)?))
@@ -541,7 +557,7 @@ impl<'a> Model<'a> {
 
         // attention over the selected cells: Q = [absorbed nope ; pe], one latent head, scale 1/sqrt(hk)
         let store = self.mla[l].as_ref().unwrap();
-        let at = Attn { nh, nkv: 1, hk: kvr + rd, hv: kvr, scale: (hk as f32).powf(-0.5), sinks: None, block: ((self.o.mem / 16) / ((kvr + rd) * 8)).clamp(16, 1024) };
+        let at = Attn { nh, nkv: 1, hk: kvr + rd, hv: kvr, scale: (hk as f32).powf(-0.5), sinks: None, block: ((self.o.mem / 16) / ((kvr + rd) * 8)).clamp(16, 1024), threads: self.o.threads };
         let mut ctx = vec![0f32; b * nh * kvr];
         for t in 0..b {
             let mut qq = vec![0f32; nh * (kvr + rd)];
@@ -636,6 +652,24 @@ impl<'a> Model<'a> {
 impl Engine for Model<'_> {
     fn pass(&mut self, toks: &[u32], logits: bool) -> R<Option<Vec<f32>>> {
         self.run(toks, logits)
+    }
+    fn pos(&self) -> usize {
+        self.pos
+    }
+    fn reset(&mut self) -> R<()> {
+        for st in self.mla.iter_mut().chain(self.ik.iter_mut()).flatten() {
+            st.clear()?;
+        }
+        for l in 0..self.c.nl {
+            if self.kda[l].is_some() {
+                self.kda[l] = Some(Kda::default());
+                if let Some(path) = self.kda_path(l) {
+                    let _ = std::fs::remove_file(path); // else `Kda::load` would resurrect the old state
+                }
+            }
+        }
+        self.pos = 0;
+        Ok(())
     }
     fn block(&self) -> usize {
         self.max_tokens()

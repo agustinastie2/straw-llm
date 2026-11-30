@@ -208,7 +208,7 @@ cargo build --release
     <h2>Honest notes</h2>
     <ul class="plain">
       <li>It is slow: speed is link bandwidth divided by bytes per token.</li>
-      <li>Not implemented yet: speculative decoding, f16 KV cache, an expert-aware cache policy, interactive chat mode, SIMD-tuned kernels.</li>
+      <li>Not implemented yet: speculative decoding, an expert-aware cache policy, several conversation slots in the server, SIMD-tuned weight kernels. New: f16/q8 KV cache and an OpenAI-compatible <code>--serve</code> mode that reuses the context between requests.</li>
       <li>No numerical comparison with llama.cpp on the real Kimi weights; the tiny-model comparisons and real answers are the evidence.</li>
       <li>Built and tested on Linux x86-64 only. straw's own code forbids <code>unsafe</code>; its dependencies (the TLS stack) do not.</li>
     </ul>

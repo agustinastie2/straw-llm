@@ -53,6 +53,28 @@ pub fn f16(h: u16) -> f32 {
     }
 }
 
+/// Branchless half -> f32 (bit-exact with [`f16`] for every input, NaN payloads aside). Written without
+/// `match` so that decoding a slice vectorises; the multiply by 2^112 also normalises subnormals.
+#[inline(always)]
+pub fn f16_fast(h: u16) -> f32 {
+    let h = h as u32;
+    let mut o = f32::from_bits((h & 0x7FFF) << 13) * f32::from_bits(0x7780_0000);
+    if h & 0x7C00 == 0x7C00 {
+        o = f32::from_bits(0x7F80_0000 | ((h & 0x3FF) << 13)); // inf / NaN
+    }
+    f32::from_bits(o.to_bits() | ((h & 0x8000) << 16))
+}
+
+/// Append `src.len() / 2` little-endian halves, widened to f32, to `out`.
+pub fn f16_slice_to_f32(src: &[u8], out: &mut Vec<f32>) {
+    out.extend(src.chunks_exact(2).map(|b| f16_fast(u16::from_le_bytes([b[0], b[1]]))));
+}
+
+/// f32 -> half bits, clamped to the finite range so a cached value can never become infinity.
+pub fn to_f16_sat(x: f32) -> u16 {
+    to_f16(x.clamp(-65504.0, 65504.0))
+}
+
 /// A batch of `b` activation vectors of length `n`: f32 plus a Q8_0 copy (block scale + i8).
 pub struct Acts {
     pub n: usize,
@@ -311,6 +333,20 @@ mod tests {
         assert_eq!(f16(0xC000), -2.0);
         assert_eq!(f16(0x0001), 2f32.powi(-24));
         assert_eq!(f16(0x7BFF), 65504.0);
+    }
+
+    #[test]
+    fn branchless_f16_matches_scalar_for_every_half() {
+        for h in 0..=u16::MAX {
+            let (a, b) = (f16(h), f16_fast(h));
+            assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()), "{h:#06x}: {a} vs {b}");
+        }
+        let bytes: Vec<u8> = [0x3C00u16, 0xC000, 0x0001].iter().flat_map(|h| h.to_le_bytes()).collect();
+        let mut out = vec![];
+        f16_slice_to_f32(&bytes, &mut out);
+        assert_eq!(out, vec![1.0, -2.0, 2f32.powi(-24)]);
+        assert_eq!(f16(to_f16_sat(1e9)), 65504.0);
+        assert_eq!(f16(to_f16_sat(-1e9)), -65504.0);
     }
 
     #[test]

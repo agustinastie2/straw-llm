@@ -3,14 +3,14 @@
 //! shards, HTTP/disk sources, the weight pipe, kernels, KV stores, attention) is shared.
 use crate::gguf::{Gguf, Pipe, R, Source};
 use crate::quant::{Acts, matmul};
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::Mutex;
 use std::time::Duration;
 
 pub mod deepseek41;
 pub mod gemma4;
 pub mod kimi_k31;
+pub mod kv;
+
+pub use kv::{KvStore, KvType, kv_store};
 
 /// Registry: matched against `general.architecture` in the GGUF.
 pub const MODELS: &[Entry] = &[gemma4::ENTRY, deepseek41::ENTRY, kimi_k31::ENTRY];
@@ -21,6 +21,22 @@ pub struct Opts {
     pub conns: usize,
     /// Keep per-layer state (KV caches, recurrent state) in files here instead of RAM.
     pub state: Option<String>,
+    /// How cached K/V rows are stored (f16 by default).
+    pub kv: KvType,
+}
+
+/// One chat message, as the OpenAI API (and every chat template) sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Msg {
+    /// `system`, `user` or `assistant`.
+    pub role: String,
+    pub content: String,
+}
+
+impl Msg {
+    pub fn new(role: &str, content: &str) -> Msg {
+        Msg { role: role.into(), content: content.into() }
+    }
 }
 
 #[derive(Default)]
@@ -33,6 +49,10 @@ pub struct Stats {
 pub trait Engine {
     /// Run `toks` through every layer; logits for the last token if asked.
     fn pass(&mut self, toks: &[u32], logits: bool) -> R<Option<Vec<f32>>>;
+    /// Tokens already run through the model (the next token gets this absolute position).
+    fn pos(&self) -> usize;
+    /// Forget the whole context: caches and recurrent state go back to the freshly loaded model.
+    fn reset(&mut self) -> R<()>;
     /// Tokens one pass may carry under the memory budget.
     fn block(&self) -> usize;
     fn stats(&self) -> Stats;
@@ -45,8 +65,8 @@ pub type Load = for<'a> fn(&'a dyn Source, &'a Gguf, Opts) -> R<Box<dyn Engine +
 pub struct Entry {
     pub arch: &'static str,
     pub about: &'static str,
-    /// Wrap a user prompt in the model's chat template.
-    pub chat: fn(&str) -> String,
+    /// Render a conversation in the model's chat template, ending where the assistant starts talking.
+    pub chat: fn(&[Msg]) -> String,
     /// End-of-turn token ids (used when no tokenizer is loaded).
     pub eos: &'static [u32],
     pub load: Load,
@@ -152,141 +172,6 @@ pub fn rope_pairs(x: &mut [f32], pos: usize, inv: &[f32], back: bool) {
     }
 }
 
-// ---------------------------------------------------------------- KV stores
-
-/// Per-layer attention cache: rows of (K, V) addressed by absolute position. RAM or disk.
-pub trait KvStore: Send {
-    /// Absolute position of the first stored row, and how many rows are stored.
-    fn base(&self) -> usize;
-    fn len(&self) -> usize;
-    fn push(&mut self, k: &[f32], v: &[f32]) -> R<()>;
-    /// Rows `[pos, pos + n)` appended to `k` / `v`.
-    fn read(&self, pos: usize, n: usize, k: &mut Vec<f32>, v: &mut Vec<f32>) -> R<()>;
-    /// Forget rows before absolute position `keep_from`.
-    fn trim(&mut self, keep_from: usize) -> R<()>;
-}
-
-pub fn kv_store(o: &Opts, name: &str, kd: usize, vd: usize) -> R<Box<dyn KvStore>> {
-    Ok(match &o.state {
-        None => Box::new(RamKv { kd, vd, k: vec![], v: vec![], base: 0 }),
-        Some(dir) => Box::new(DiskKv::new(&format!("{dir}/{name}.kv"), kd, vd)?),
-    })
-}
-
-pub struct RamKv {
-    kd: usize,
-    vd: usize,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    base: usize,
-}
-
-impl KvStore for RamKv {
-    fn base(&self) -> usize {
-        self.base
-    }
-    fn len(&self) -> usize {
-        self.k.len() / self.kd
-    }
-    fn push(&mut self, k: &[f32], v: &[f32]) -> R<()> {
-        self.k.extend_from_slice(k);
-        self.v.extend_from_slice(v);
-        Ok(())
-    }
-    fn read(&self, pos: usize, n: usize, k: &mut Vec<f32>, v: &mut Vec<f32>) -> R<()> {
-        let r = pos - self.base;
-        k.extend_from_slice(&self.k[r * self.kd..(r + n) * self.kd]);
-        v.extend_from_slice(&self.v[r * self.vd..(r + n) * self.vd]);
-        Ok(())
-    }
-    fn trim(&mut self, keep_from: usize) -> R<()> {
-        let drop = keep_from.saturating_sub(self.base).min(self.len());
-        self.k.drain(..drop * self.kd);
-        self.v.drain(..drop * self.vd);
-        self.base += drop;
-        Ok(())
-    }
-}
-
-/// Rows stored back to back in one file (`k` then `v` per row). Trimming only moves a cursor;
-/// the file is rewritten once more than half of it is dead.
-pub struct DiskKv {
-    path: String,
-    f: Mutex<File>,
-    kd: usize,
-    vd: usize,
-    base: usize,  // absolute position of the first live row
-    pbase: usize, // absolute position of the first physical row
-    rows: usize,  // physical rows
-}
-
-impl DiskKv {
-    fn new(path: &str, kd: usize, vd: usize) -> R<DiskKv> {
-        if let Some(d) = std::path::Path::new(path).parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
-        Ok(DiskKv { path: path.into(), f: Mutex::new(f), kd, vd, base: 0, pbase: 0, rows: 0 })
-    }
-    fn rb(&self) -> usize {
-        (self.kd + self.vd) * 4
-    }
-}
-
-impl KvStore for DiskKv {
-    fn base(&self) -> usize {
-        self.base
-    }
-    fn len(&self) -> usize {
-        self.pbase + self.rows - self.base
-    }
-    fn push(&mut self, k: &[f32], v: &[f32]) -> R<()> {
-        let mut b = Vec::with_capacity(self.rb());
-        k.iter().chain(v).for_each(|x| b.extend(x.to_le_bytes()));
-        let mut f = self.f.lock().unwrap();
-        f.seek(SeekFrom::Start((self.rows * self.rb()) as u64))?;
-        f.write_all(&b)?;
-        self.rows += 1;
-        Ok(())
-    }
-    fn read(&self, pos: usize, n: usize, k: &mut Vec<f32>, v: &mut Vec<f32>) -> R<()> {
-        let mut b = vec![0u8; n * self.rb()];
-        {
-            let mut f = self.f.lock().unwrap();
-            f.seek(SeekFrom::Start(((pos - self.pbase) * self.rb()) as u64))?;
-            f.read_exact(&mut b)?;
-        }
-        for row in b.chunks_exact(self.rb()) {
-            let fl = |c: &[u8]| f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            k.extend(row[..self.kd * 4].chunks_exact(4).map(fl));
-            v.extend(row[self.kd * 4..].chunks_exact(4).map(fl));
-        }
-        Ok(())
-    }
-    fn trim(&mut self, keep_from: usize) -> R<()> {
-        self.base = keep_from.clamp(self.base, self.pbase + self.rows);
-        let dead = self.base - self.pbase;
-        if dead > 1024 && dead * 2 > self.rows {
-            let mut f = self.f.lock().unwrap();
-            let mut live = vec![0u8; (self.rows - dead) * self.rb()];
-            f.seek(SeekFrom::Start((dead * self.rb()) as u64))?;
-            f.read_exact(&mut live)?;
-            f.set_len(0)?;
-            f.seek(SeekFrom::Start(0))?;
-            f.write_all(&live)?;
-            self.rows -= dead;
-            self.pbase = self.base;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for DiskKv {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 // ---------------------------------------------------------------- flash-style attention
 
 /// Which cached positions a query attends to.
@@ -308,7 +193,27 @@ pub struct Attn<'a> {
     pub sinks: Option<&'a [f32]>,
     /// Rows read from the store at a time.
     pub block: usize,
+    /// Threads the blocks of one query may be spread over (1 = serial; results are bit-identical).
+    pub threads: usize,
 }
+
+/// Dot product with eight independent accumulators: a plain `.sum()` is one serial dependency
+/// chain that the compiler may not reorder, this form turns into SIMD multiply-adds.
+#[inline]
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.zip(cb) {
+        for i in 0..8 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7])) + tail
+}
+
+/// Queries with less work than this (positions x heads x head dims) are not worth waking threads for.
+const PAR_WORK: usize = 1 << 18;
 
 /// Exact softmax attention for one query (`q` is `[nh][hk]`, `out` is `[nh][hv]`), computed
 /// FlashAttention-style: K/V stream through in blocks while a running max, sum and weighted
@@ -318,65 +223,152 @@ pub fn attend(st: &dyn KvStore, a: &Attn, q: &[f32], sel: &Sel, out: &mut [f32])
     attend_parts(&[(st, sel)], a, q, out)
 }
 
+/// Softmax state of every head over some set of rows: running max, sum of exponentials, and the
+/// weighted value sum (relative to the max). Partials over disjoint rows combine exactly.
+struct Partial {
+    m: Vec<f32>,
+    z: Vec<f32>,
+    o: Vec<f32>,
+}
+
+/// Fold `n` cached rows (`kb`, `vb`) into one head's running softmax state `(m, z, o)`.
+#[allow(clippy::too_many_arguments)]
+fn head_block(a: &Attn, qh: &[f32], kb: &[f32], vb: &[f32], n: usize, kvh: usize, m: &mut f32, z: &mut f32, o: &mut [f32], sc: &mut Vec<f32>) {
+    let (hk, hv) = (a.hk, a.hv);
+    sc.clear();
+    let mut bm = *m;
+    for j in 0..n {
+        let s = a.scale * dot(qh, &kb[j * a.nkv * hk + kvh * hk..][..hk]);
+        bm = bm.max(s);
+        sc.push(s);
+    }
+    let corr = (*m - bm).exp();
+    o.iter_mut().for_each(|x| *x *= corr);
+    *z *= corr;
+    for (j, s) in sc.iter().enumerate() {
+        let p = (s - bm).exp();
+        *z += p;
+        let v = &vb[j * a.nkv * hv + kvh * hv..][..hv];
+        o.iter_mut().zip(v).for_each(|(o, v)| *o += p * v);
+    }
+    *m = bm;
+}
+
+/// Read the runs of consecutive rows (one store read each) and attend to them from scratch.
+fn partial(st: &dyn KvStore, runs: &[(usize, usize)], a: &Attn, q: &[f32], buf: &mut (Vec<f32>, Vec<f32>, Vec<f32>)) -> R<Partial> {
+    let (kb, vb, sc) = buf;
+    kb.clear();
+    vb.clear();
+    for &(p, n) in runs {
+        st.read(p, n, kb, vb)?;
+    }
+    let n: usize = runs.iter().map(|r| r.1).sum();
+    let (nh, hk, hv) = (a.nh, a.hk, a.hv);
+    let mut p = Partial { m: vec![f32::NEG_INFINITY; nh], z: vec![0.0; nh], o: vec![0.0; nh * hv] };
+    for h in 0..nh {
+        head_block(a, &q[h * hk..(h + 1) * hk], kb, vb, n, h / (nh / a.nkv), &mut p.m[h], &mut p.z[h], &mut p.o[h * hv..(h + 1) * hv], sc);
+    }
+    Ok(p)
+}
+
+/// `acc += p`, rescaling both to their common maximum.
+fn merge(acc: &mut Partial, p: &Partial, hv: usize) {
+    for h in 0..acc.m.len() {
+        if p.m[h] == f32::NEG_INFINITY {
+            continue; // nothing attended
+        }
+        let o = &mut acc.o[h * hv..(h + 1) * hv];
+        if acc.m[h] == f32::NEG_INFINITY {
+            (acc.m[h], acc.z[h]) = (p.m[h], p.z[h]);
+            o.copy_from_slice(&p.o[h * hv..(h + 1) * hv]);
+            continue;
+        }
+        let mx = acc.m[h].max(p.m[h]);
+        let (ca, cp) = ((acc.m[h] - mx).exp(), (p.m[h] - mx).exp());
+        acc.z[h] = acc.z[h] * ca + p.z[h] * cp;
+        o.iter_mut().zip(&p.o[h * hv..(h + 1) * hv]).for_each(|(x, y)| *x = *x * ca + y * cp);
+        acc.m[h] = mx;
+    }
+}
+
 /// Same, over several (store, selection) parts folded into one softmax, e.g. a sliding window of
 /// raw rows plus a handful of selected compressed rows.
+///
+/// The cache is cut into blocks of `a.block` rows (a fixed partition, whatever the thread count).
+/// Every block yields a [`Partial`]; the partials are merged in block order. With `a.threads > 1`
+/// the blocks are read, decoded and attended by different threads (split-K, "flash-decoding"), so
+/// long contexts scale with cores; the result is bit-identical to the serial run.
 pub fn attend_parts(parts: &[(&dyn KvStore, &Sel)], a: &Attn, q: &[f32], out: &mut [f32]) -> R<()> {
     let (nh, hk, hv) = (a.nh, a.hk, a.hv);
-    let grp = nh / a.nkv;
-    let (mut m, mut z) = (vec![f32::NEG_INFINITY; nh], vec![0f32; nh]);
-    if let Some(s) = a.sinks {
-        m.copy_from_slice(&s[..nh]);
-        z.iter_mut().for_each(|z| *z = 1.0);
-    }
-    out[..nh * hv].fill(0.0);
-    let (mut kb, mut vb, mut sc) = (vec![], vec![], vec![]);
+    let block = a.block.max(1);
+    // (store, runs of consecutive rows) per block; scattered rows are read one by one
+    let mut tasks: Vec<(&dyn KvStore, Vec<(usize, usize)>)> = vec![];
     for (st, sel) in parts {
-        let positions: Vec<usize> = match sel {
-            Sel::Range(lo, hi) if lo <= hi => (*lo..=*hi).collect(),
-            Sel::Range(..) => vec![],
-            Sel::List(l) => l.to_vec(),
-        };
-        for chunk in positions.chunks(a.block.max(1)) {
-            kb.clear();
-            vb.clear();
-            // consecutive runs are one read, scattered rows are read one by one
-            let mut i = 0;
-            while i < chunk.len() {
-                let mut j = i + 1;
-                while j < chunk.len() && chunk[j] == chunk[j - 1] + 1 {
-                    j += 1;
+        match sel {
+            Sel::Range(lo, hi) if lo <= hi => tasks.extend((*lo..=*hi).step_by(block).map(|s| (*st, vec![(s, block.min(hi - s + 1))]))),
+            Sel::Range(..) => {}
+            Sel::List(l) => {
+                for chunk in l.chunks(block) {
+                    let mut runs: Vec<(usize, usize)> = vec![];
+                    for &p in chunk {
+                        match runs.last_mut() {
+                            Some(r) if p == r.0 + r.1 => r.1 += 1,
+                            _ => runs.push((p, 1)),
+                        }
+                    }
+                    tasks.push((*st, runs));
                 }
-                st.read(chunk[i], j - i, &mut kb, &mut vb)?;
-                i = j;
-            }
-            let n = chunk.len();
-            for h in 0..nh {
-                let (qh, kvh) = (&q[h * hk..(h + 1) * hk], h / grp);
-                sc.clear();
-                let mut bm = m[h];
-                for j in 0..n {
-                    let k = &kb[j * a.nkv * hk + kvh * hk..][..hk];
-                    let s = a.scale * qh.iter().zip(k).map(|(x, y)| x * y).sum::<f32>();
-                    bm = bm.max(s);
-                    sc.push(s);
-                }
-                let corr = (m[h] - bm).exp();
-                let o = &mut out[h * hv..(h + 1) * hv];
-                o.iter_mut().for_each(|x| *x *= corr);
-                z[h] *= corr;
-                for (j, s) in sc.iter().enumerate() {
-                    let p = (s - bm).exp();
-                    z[h] += p;
-                    let v = &vb[j * a.nkv * hv + kvh * hv..][..hv];
-                    o.iter_mut().zip(v).for_each(|(o, v)| *o += p * v);
-                }
-                m[h] = bm;
             }
         }
     }
+    // the sinks start the softmax off with some mass that carries no value
+    let mut acc = Partial { m: vec![f32::NEG_INFINITY; nh], z: vec![0.0; nh], o: vec![0.0; nh * hv] };
+    if let Some(s) = a.sinks {
+        acc.m.copy_from_slice(&s[..nh]);
+        acc.z.fill(1.0);
+    }
+    let rows: usize = tasks.iter().map(|t| t.1.iter().map(|r| r.1).sum::<usize>()).sum();
+    let nt = if a.threads > 1 && tasks.len() > 1 && rows * nh * (hk + hv) >= PAR_WORK { a.threads.min(tasks.len()) } else { 1 };
+    if nt == 1 {
+        let mut buf = Default::default();
+        for (st, runs) in &tasks {
+            merge(&mut acc, &partial(*st, runs, a, q, &mut buf)?, hv);
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut done: Vec<(usize, Result<Partial, String>)> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..nt)
+                .map(|_| {
+                    s.spawn(|| {
+                        let (mut buf, mut mine) = (Default::default(), vec![]);
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((st, runs)) = tasks.get(i) else { break };
+                            let r = partial(*st, runs, a, q, &mut buf).map_err(|e| e.to_string());
+                            let failed = r.is_err();
+                            mine.push((i, r));
+                            if failed {
+                                next.store(tasks.len(), std::sync::atomic::Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        });
+        done.sort_by_key(|d| d.0);
+        for (_, p) in done {
+            merge(&mut acc, &p?, hv);
+        }
+    }
     for h in 0..nh {
-        if z[h] > 0.0 {
-            out[h * hv..(h + 1) * hv].iter_mut().for_each(|x| *x /= z[h]);
+        let o = &mut out[h * hv..(h + 1) * hv];
+        if acc.z[h] > 0.0 {
+            o.iter_mut().zip(&acc.o[h * hv..(h + 1) * hv]).for_each(|(x, y)| *x = y / acc.z[h]);
+        } else {
+            o.fill(0.0);
         }
     }
     Ok(())
@@ -384,6 +376,7 @@ pub fn attend_parts(parts: &[(&dyn KvStore, &Sel)], a: &Attn, q: &[f32], out: &m
 
 #[cfg(test)]
 mod tests {
+    use super::kv::{DiskKv, RamKv};
     use super::*;
 
     fn fill(n: usize, seed: u32) -> Vec<f32> {
@@ -412,50 +405,124 @@ mod tests {
         out
     }
 
+    /// Compare against materialising every score, for all three KV types, RAM and disk.
     #[test]
     fn flash_attention_equals_naive_ram_and_disk() {
         let dir = std::env::temp_dir().join(format!("straw-kv-{}", std::process::id()));
-        let o = Opts { mem: 1 << 20, threads: 1, conns: 1, state: Some(dir.to_str().unwrap().into()) };
         // GQA (4 heads over 2 kv heads), distinct K and V head dims (as in absorbed MLA), sinks
-        for (nh, nkv, hk, hv, sinks) in [(4, 2, 8, 6, false), (4, 2, 8, 6, true), (6, 1, 5, 5, true), (2, 2, 4, 4, false)] {
-            let sk = fill(nh, 9);
-            let a = Attn { nh, nkv, hk, hv, scale: 0.37, sinks: sinks.then_some(&sk[..]), block: 7 };
-            let (kd, vd, n) = (nkv * hk, nkv * hv, 40);
-            let (kr, vr) = (fill(n * kd, 1), fill(n * vd, 2));
-            let mut ram = RamKv { kd, vd, k: vec![], v: vec![], base: 0 };
-            let mut disk = DiskKv::new(&format!("{}/t{nh}{nkv}.kv", dir.to_str().unwrap()), kd, vd).unwrap();
-            for r in 0..n {
-                ram.push(&kr[r * kd..(r + 1) * kd], &vr[r * vd..(r + 1) * vd]).unwrap();
-                disk.push(&kr[r * kd..(r + 1) * kd], &vr[r * vd..(r + 1) * vd]).unwrap();
-            }
-            let q = fill(nh * hk, 5);
-            let scattered = [3usize, 4, 5, 11, 12, 30, 39];
-            for (sel, pos) in [(Sel::Range(0, n - 1), (0..n).collect::<Vec<_>>()), (Sel::Range(25, 39), (25..40).collect()), (Sel::List(&scattered), scattered.to_vec())] {
-                let want = naive(&a, &kr, &vr, &q, &pos, 0);
-                let (mut o1, mut o2) = (vec![0f32; nh * hv], vec![0f32; nh * hv]);
-                attend(&ram, &a, &q, &sel, &mut o1).unwrap();
-                attend(&disk, &a, &q, &sel, &mut o2).unwrap();
-                assert_eq!(o1, o2, "disk and RAM stores must be bit-identical");
-                for (x, y) in o1.iter().zip(&want) {
-                    assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+        for (ty, tol) in [(KvType::F32, 1e-5), (KvType::F16, 3e-3), (KvType::Q8, 3e-2)] {
+            for (nh, nkv, hk, hv, sinks) in [(4, 2, 8, 6, false), (4, 2, 8, 6, true), (6, 1, 5, 5, true), (2, 2, 4, 4, false)] {
+                let sk = fill(nh, 9);
+                let a = Attn { nh, nkv, hk, hv, scale: 0.37, sinks: sinks.then_some(&sk[..]), block: 7, threads: 1 };
+                let (kd, vd, n) = (nkv * hk, nkv * hv, 40);
+                let (kr, vr) = (fill(n * kd, 1), fill(n * vd, 2));
+                let mut ram = RamKv::new(ty, kd, vd);
+                let mut disk = DiskKv::new(ty, &format!("{}/t{}{nh}{nkv}{sinks}.kv", dir.to_str().unwrap(), ty.name()), kd, vd).unwrap();
+                for r in 0..n {
+                    ram.push(&kr[r * kd..(r + 1) * kd], &vr[r * vd..(r + 1) * vd]).unwrap();
+                    disk.push(&kr[r * kd..(r + 1) * kd], &vr[r * vd..(r + 1) * vd]).unwrap();
+                }
+                let q = fill(nh * hk, 5);
+                let scattered = [3usize, 4, 5, 11, 12, 30, 39];
+                for (sel, pos) in [(Sel::Range(0, n - 1), (0..n).collect::<Vec<_>>()), (Sel::Range(25, 39), (25..40).collect()), (Sel::List(&scattered), scattered.to_vec())] {
+                    let want = naive(&a, &kr, &vr, &q, &pos, 0);
+                    let (mut o1, mut o2) = (vec![0f32; nh * hv], vec![0f32; nh * hv]);
+                    attend(&ram, &a, &q, &sel, &mut o1).unwrap();
+                    attend(&disk, &a, &q, &sel, &mut o2).unwrap();
+                    assert_eq!(o1, o2, "{ty:?}: disk and RAM stores must be bit-identical");
+                    for (x, y) in o1.iter().zip(&want) {
+                        assert!((x - y).abs() < tol, "{ty:?}: {x} vs {y}");
+                    }
                 }
             }
         }
-        let _ = o;
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Spreading the heads over threads must not change a single bit.
     #[test]
-    fn disk_trim_compacts_and_keeps_positions() {
-        let path = std::env::temp_dir().join(format!("straw-trim-{}.kv", std::process::id()));
-        let mut d = DiskKv::new(path.to_str().unwrap(), 2, 1).unwrap();
-        for i in 0..3000 {
-            d.push(&[i as f32, -(i as f32)], &[i as f32 * 2.0]).unwrap();
+    fn threaded_attention_is_bit_identical_to_serial() {
+        let (nh, nkv, hk, hv, n) = (8, 2, 64, 48, 700);
+        assert!(n * nh * (hk + hv) >= PAR_WORK, "the test must actually take the threaded path");
+        let (kd, vd) = (nkv * hk, nkv * hv);
+        let (kr, vr) = (fill(n * kd, 1), fill(n * vd, 2));
+        let sk = fill(nh, 4);
+        for ty in [KvType::F32, KvType::F16, KvType::Q8] {
+            let mut st = RamKv::new(ty, kd, vd);
+            for r in 0..n {
+                st.push(&kr[r * kd..(r + 1) * kd], &vr[r * vd..(r + 1) * vd]).unwrap();
+            }
+            let q = fill(nh * hk, 5);
+            let scattered: Vec<usize> = (0..n).filter(|i| i % 3 != 1).collect();
+            for sel in [Sel::Range(0, n - 1), Sel::Range(100, 600), Sel::List(&scattered)] {
+                let run = |threads| {
+                    let a = Attn { nh, nkv, hk, hv, scale: 0.125, sinks: Some(&sk), block: 128, threads };
+                    let mut o = vec![0f32; nh * hv];
+                    attend(&st, &a, &q, &sel, &mut o).unwrap();
+                    o
+                };
+                let serial = run(1);
+                assert!(serial.iter().all(|x| x.is_finite()));
+                for t in [2, 3, 8, 64] {
+                    assert_eq!(run(t), serial, "{ty:?} with {t} threads");
+                }
+            }
         }
-        d.trim(2500).unwrap(); // > 1024 dead and more than half: compacts
-        assert_eq!((d.base(), d.len()), (2500, 500));
-        let (mut k, mut v) = (vec![], vec![]);
-        d.read(2999, 1, &mut k, &mut v).unwrap();
-        assert_eq!((k, v), (vec![2999.0, -2999.0], vec![5998.0]));
+    }
+
+    #[test]
+    fn dot_matches_a_plain_sum() {
+        for n in [0usize, 1, 7, 8, 9, 64, 100, 513] {
+            let (a, b) = (fill(n, 1), fill(n, 2));
+            let want: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            assert!((dot(&a, &b) - want).abs() < 1e-3, "n={n}");
+        }
+    }
+
+    /// `cargo test --release -- --ignored --nocapture bench_attention`: timings, not assertions.
+    #[test]
+    #[ignore]
+    fn bench_attention() {
+        use std::time::Instant;
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        // the serial dependency chain this replaced vs the eight-accumulator dot
+        let (a, b) = (fill(256, 1), fill(256, 2));
+        let reps = 2_000_000;
+        let t = Instant::now();
+        let mut sink = 0f32;
+        for i in 0..reps {
+            sink += a.iter().zip(&b).map(|(x, y)| x * y + i as f32 * 0.0).sum::<f32>();
+        }
+        let old = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        for i in 0..reps {
+            sink += dot(&a, &b) + i as f32 * 0.0;
+        }
+        let new = t.elapsed().as_secs_f64();
+        println!("dot(256): old {:.1} ns, new {:.1} ns ({:.1}x)  [{sink}]", old / reps as f64 * 1e9, new / reps as f64 * 1e9, old / new);
+        let (nh, nkv, hd) = (16, 4, 256);
+        let kd = nkv * hd;
+        for n in [4096usize, 16384] {
+            let row = fill(kd, 1);
+            for ty in [KvType::F32, KvType::F16, KvType::Q8] {
+                let mut st = RamKv::new(ty, kd, kd);
+                for _ in 0..n {
+                    st.push(&row, &row).unwrap();
+                }
+                let q = fill(nh * hd, 5);
+                let mut line = format!("ctx {n:>5} {:>3}: {:>6.1} MB/layer |", ty.name(), n as f64 * (ty.row_bytes(kd) * 2) as f64 / 1e6);
+                for threads in [1, cores] {
+                    let a = Attn { nh, nkv, hk: hd, hv: hd, scale: 0.0625, sinks: None, block: 1024, threads };
+                    let mut o = vec![0f32; nh * hd];
+                    attend(&st, &a, &q, &Sel::Range(0, n - 1), &mut o).unwrap();
+                    let t = Instant::now();
+                    for _ in 0..5 {
+                        attend(&st, &a, &q, &Sel::Range(0, n - 1), &mut o).unwrap();
+                    }
+                    line += &format!(" {threads:>2} thr: {:>6.2} ms", t.elapsed().as_secs_f64() / 5.0 * 1e3);
+                }
+                println!("{line}");
+            }
+        }
     }
 }

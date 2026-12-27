@@ -12,7 +12,7 @@ import argparse, sys
 import numpy as np
 
 ap = argparse.ArgumentParser()
-ap.add_argument("arch", choices=["deepseek41", "kimi-k31"])
+ap.add_argument("arch", choices=["deepseek41", "kimi-k31", "muse-glimmer", "qwen4exp"])
 ap.add_argument("out")
 ap.add_argument("--gguf-py", required=True)
 ap.add_argument("--seed", type=int, default=1)
@@ -49,6 +49,8 @@ def mat(w, name, *ne, scale=None, kind="w"):
     shape = tuple(reversed(ne))
     if kind == "ones":
         x = np.ones(shape, dtype=np.float32)
+    elif kind == "norm":  # a norm gain that is not all ones, so a swapped or skipped weight shows
+        x = (1.0 + 0.3 * rng.standard_normal(shape)).astype(np.float32)
     elif kind == "zeros":
         x = np.zeros(shape, dtype=np.float32)
     else:
@@ -287,5 +289,167 @@ def kimi_k31():
     w.close()
 
 
-{"deepseek41": deepseek41, "kimi-k31": kimi_k31}[a.arch]()
+def muse_glimmer():
+    d, nl, nh, nkv, hd, ff, win = 256, 8, 8, 2, 32, 512, 4  # multiples of 256, so Q4_K applies everywhere
+
+    w = gguf.GGUFWriter(a.out, "muse-glimmer")
+    p = "muse-glimmer."
+    w.add_name("tiny-muse-glimmer")
+    w.add_uint32(p + "block_count", nl)
+    w.add_uint32(p + "context_length", 4096)
+    w.add_uint32(p + "embedding_length", d)
+    w.add_uint32(p + "feed_forward_length", ff)
+    w.add_uint32(p + "attention.head_count", nh)
+    w.add_uint32(p + "attention.head_count_kv", nkv)
+    w.add_float32(p + "rope.freq_base", 500000.0)
+    w.add_float32(p + "attention.layer_norm_rms_epsilon", 1e-5)
+    w.add_uint32(p + "attention.key_length", hd)
+    w.add_uint32(p + "attention.value_length", hd)
+    w.add_float32(p + "final_logit_softcapping", 3.0)  # low enough to bite on random weights
+    w.add_float32(p + "logit_scale", 0.5)
+    w.add_uint32(p + "attention.sliding_window", win)
+    w.add_array(p + "attention.sliding_window_pattern", [i % 4 != 3 for i in range(nl)])
+    add_vocab(w, "llama4")
+
+    mat(w, "token_embd.weight", d, V, scale=1.0)
+    mat(w, "output_norm.weight", d, kind="norm")
+    mat(w, "output.weight", d, V)
+    for i in range(nl):
+        b = f"blk.{i}."
+        for n in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"):
+            mat(w, b + n + ".weight", d, kind="norm")
+        mat(w, b + "attn_q.weight", d, nh * hd)
+        mat(w, b + "attn_k.weight", d, nkv * hd)
+        mat(w, b + "attn_v.weight", d, nkv * hd)
+        mat(w, b + "attn_gate.weight", d, nh * hd, scale=0.2)
+        mat(w, b + "attn_output.weight", nh * hd, d)
+        mat(w, b + "attn_q_norm.weight", hd, kind="norm")
+        mat(w, b + "attn_k_norm.weight", hd, kind="norm")
+        mat(w, b + "ffn_gate.weight", d, ff)
+        mat(w, b + "ffn_up.weight", d, ff)
+        mat(w, b + "ffn_down.weight", ff, d)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def qwen4exp():
+    d, nl, nh, nkv, hd, rd, hc, lr = 128, 8, 4, 2, 32, 16, 4, 32  # 4 PLE heads of 32 = d, so IQ4_NL applies
+    khd, nk, nv, conv = 16, 4, 8, 4
+    ne, nu, ffe, ffs = 8, 3, 32, 32
+    ix_h, ix_d, ix_k, ratio = 2, 32, 8, 4  # a budget of two blocks: the indexer selects from position 11 on
+    ple_layer, ngram, per, ple_dim, kern = 1, 3, 2, 32, 4
+    primes = [67, 71, 73, 79]
+    offs = np.concatenate([[0], np.cumsum(primes)[:-1]]).tolist()
+    cd, vd = 2 * nk * khd + nv * khd, nv * khd
+    recr = [(i + 1) % 4 != 0 for i in range(nl)]
+
+    w = gguf.GGUFWriter(a.out, "qwen4exp")
+    p = "qwen4exp."
+    w.add_name("tiny-qwen4")
+    w.add_uint32(p + "block_count", nl)
+    w.add_uint32(p + "context_length", 4096)
+    w.add_uint32(p + "embedding_length", d)
+    w.add_uint32(p + "attention.head_count", nh)
+    w.add_uint32(p + "attention.head_count_kv", nkv)
+    w.add_uint32(p + "attention.key_length", hd)
+    w.add_uint32(p + "attention.value_length", hd)
+    arr(w, p + "rope.dimension_sections", [3, 3, 2, 0])
+    w.add_uint32(p + "rope.dimension_count", rd)
+    w.add_float32(p + "rope.freq_base", 10000.0)
+    w.add_float32(p + "attention.layer_norm_rms_epsilon", 1e-6)
+    w.add_uint32(p + "expert_count", ne)
+    w.add_uint32(p + "expert_used_count", nu)
+    w.add_uint32(p + "expert_feed_forward_length", ffe)
+    w.add_uint32(p + "expert_shared_feed_forward_length", ffs)
+    w.add_uint32(p + "ssm.conv_kernel", conv)
+    w.add_uint32(p + "ssm.state_size", khd)
+    w.add_uint32(p + "ssm.group_count", nk)
+    w.add_uint32(p + "ssm.time_step_rank", nv)
+    w.add_uint32(p + "ssm.inner_size", vd)
+    w.add_array(p + "attention.recurrent_layers", recr)
+    w.add_uint32(p + "hyper_connection.count", hc)
+    w.add_uint32(p + "hyper_connection.low_rank", lr)
+    w.add_uint32(p + "attention.indexer.head_count", ix_h)
+    w.add_uint32(p + "attention.indexer.key_length", ix_d)
+    w.add_uint32(p + "attention.indexer.top_k", ix_k)
+    arr(w, p + "attention.compress_ratios", [0 if r else ratio for r in recr])
+    arr(w, p + "ple.layers", [ple_layer])
+    w.add_uint32(p + "ple.ngram_size", ngram)
+    w.add_uint32(p + "ple.heads_per_ngram", per)
+    w.add_uint32(p + "ple.conv_kernel", kern)
+    w.add_uint32(p + "ple.eos_token_id", 1)
+    w.add_uint32(p + "embedding_length_per_layer_input", ple_dim)
+    arr(w, p + "ple.layer_multipliers", [23703573157769, 20109073645365, 8052911324071], "u64")
+    arr(w, p + "ple.head_offsets", offs, "u64")
+    arr(w, p + "ple.head_vocab_sizes", primes, "u64")
+    add_vocab(w, "qwen4")
+
+    mat(w, "token_embd.weight", d, V, scale=1.0)
+    mat(w, "per_layer_token_embd.weight", ple_dim, sum(primes), scale=1.0)
+    mat(w, "output.weight", d, V)
+
+    def mixer(pre, merged, inject):
+        mat(w, pre + "_norm.weight", d * hc, kind="norm")
+        if inject and merged:
+            mat(w, pre + "_down_inject.weight", d * hc, lr + hc)
+        else:
+            mat(w, pre + "_down.weight", d * hc, lr)
+            if inject:
+                mat(w, pre + "_inject.weight", d * hc, hc)
+        mat(w, pre + "_up.weight", lr, d * hc)
+
+    mixer("output_hc", False, False)
+    for i in range(nl):
+        b = f"blk.{i}."
+        merged = i % 3 != 2  # both layouts the converter may write
+        mixer(b + "hc_attn", merged, True)
+        mixer(b + "hc_ffn", not merged, True)
+        if recr[i]:
+            if merged:
+                mat(w, b + "attn_qkv_gate.weight", d, cd + vd)
+                mat(w, b + "ssm_beta_alpha.weight", d, 2 * nv)
+            else:
+                mat(w, b + "attn_qkv.weight", d, cd)
+                mat(w, b + "attn_gate.weight", d, vd)
+                mat(w, b + "ssm_beta.weight", d, nv)
+                mat(w, b + "ssm_alpha.weight", d, nv)
+            mat(w, b + "ssm_conv1d.weight", conv, cd, scale=0.6)
+            mat(w, b + "ssm_dt.bias", nv, scale=1.0)
+            w.add_tensor(b + "ssm_a", -np.exp(rng.standard_normal(nv) - 1.0).astype(np.float32))
+            mat(w, b + "ssm_norm.weight", khd, kind="norm")
+            mat(w, b + "ssm_out.weight", vd, d)
+        else:
+            mat(w, b + "attn_q.weight", d, nh * 2 * hd)
+            mat(w, b + "attn_k.weight", d, nkv * hd)
+            mat(w, b + "attn_v.weight", d, nkv * hd)
+            mat(w, b + "attn_q_norm.weight", hd, kind="norm")
+            mat(w, b + "attn_k_norm.weight", hd, kind="norm")
+            mat(w, b + "attn_output.weight", nh * hd, d)
+            mat(w, b + "indexer.q_proj.weight", d, ix_h * ix_d)
+            mat(w, b + "indexer.k_proj.weight", d, ix_d)
+            mat(w, b + "indexer.q_norm.weight", ix_d, kind="norm")
+            mat(w, b + "indexer.k_norm.weight", ix_d, kind="norm")
+        if i == ple_layer:
+            mat(w, b + "ple_key.weight", d, d * hc)
+            mat(w, b + "ple_value.weight", d, d)
+            for n in ("ple_norm_key", "ple_norm_query", "ple_norm_conv"):
+                mat(w, b + n + ".weight", d * hc, kind="norm")
+            mat(w, b + "ple_conv1d.weight", kern, d * hc, scale=0.5)
+        mat(w, b + "ffn_gate_inp.weight", d, ne, scale=1.0)
+        mat(w, b + "ffn_gate_exps.weight", d, ffe, ne)
+        mat(w, b + "ffn_up_exps.weight", d, ffe, ne)
+        mat(w, b + "ffn_down_exps.weight", ffe, d, ne)
+        mat(w, b + "ffn_gate_inp_shexp.weight", d)
+        mat(w, b + "ffn_gate_shexp.weight", d, ffs)
+        mat(w, b + "ffn_up_shexp.weight", d, ffs)
+        mat(w, b + "ffn_down_shexp.weight", ffs, d)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+{"deepseek41": deepseek41, "kimi-k31": kimi_k31, "muse-glimmer": muse_glimmer, "qwen4exp": qwen4exp}[a.arch]()
 print("wrote", a.out)

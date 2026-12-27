@@ -1,7 +1,8 @@
-//! Gemma 4 tokenizer: SPM-style BPE (spaces -> '▁', split on newlines, lowest-rank merge first,
-//! `<0xXX>` byte fallback), as in llama.cpp. Built straight from the GGUF vocab + merges.
+//! Tokenizers, as in llama.cpp, built straight from the GGUF vocab + merges: Gemma's SPM-style BPE
+//! (spaces -> '▁', split on newlines, `<0xXX>` byte fallback) and byte-level (GPT-2 alphabet) BPE with
+//! a per-model pre-tokenizer. Both merge the lowest rank first.
 use crate::gguf::{Gguf, R, V};
-use crate::unicode::{LETTER, MARK, NUMBER, PUNCT, SYMBOL, flags, is_han, is_ws};
+use crate::unicode::{LETTER, LOWERCASE, MARK, NUMBER, PUNCT, SYMBOL, TITLECASE, UPPERCASE, flags, is_han, is_ws};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -17,6 +18,21 @@ enum Kind {
 pub enum Pre {
     Joyai,
     K2,
+    /// The o200k pattern (`llama4`, Muse Glimmer).
+    Llama4,
+    /// `llama4`'s pattern with whole vocab words emitted as they are (Meta's own Muse Glimmer files).
+    Inkling2,
+    Qwen4,
+    Tekken,
+    /// Tekken with numbers split into groups of three, counted from the right (Mistral 5).
+    TekkenNum3,
+}
+
+impl Pre {
+    /// llama.cpp `ignore_merges`: a whole piece that is in the vocab is emitted without BPE.
+    fn ignores_merges(self) -> bool {
+        matches!(self, Pre::Inkling2 | Pre::Qwen4 | Pre::Tekken | Pre::TekkenNum3)
+    }
 }
 
 pub struct Tok {
@@ -41,12 +57,22 @@ impl Tok {
         let mut special: Vec<u32> = (0..toks.len() as u32).filter(|&i| matches!(kinds[i as usize], 3 | 4)).collect();
         special.sort_by_key(|&i| std::cmp::Reverse(toks[i as usize].len()));
         let mut eos = vec![g.num("tokenizer.ggml.eos_token_id")? as u32];
+        eos.extend(g.num("tokenizer.ggml.eot_token_id").ok().map(|i| i as u32));
         for t in ["<turn|>", "<end_of_turn>"] {
             eos.extend(toks.iter().position(|x| x == t).map(|i| i as u32));
         }
+        let pre = |p: &str| match p {
+            "joyai-llm" => Some(Pre::Joyai),
+            "kimi-k2" => Some(Pre::K2),
+            "llama4" => Some(Pre::Llama4),
+            "inkling2" => Some(Pre::Inkling2),
+            "qwen4" => Some(Pre::Qwen4),
+            "tekken" => Some(Pre::Tekken),
+            "tekken-num3" => Some(Pre::TekkenNum3),
+            _ => None,
+        };
         let kind = match (g.kv.get("tokenizer.ggml.model"), g.kv.get("tokenizer.ggml.pre")) {
-            (Some(V::Str(m)), Some(V::Str(p))) if m == "gpt2" && p == "joyai-llm" => Kind::Bytes(Pre::Joyai),
-            (Some(V::Str(m)), Some(V::Str(p))) if m == "gpt2" && p == "kimi-k2" => Kind::Bytes(Pre::K2),
+            (Some(V::Str(m)), Some(V::Str(p))) if m == "gpt2" && pre(p).is_some() => Kind::Bytes(pre(p).unwrap()),
             (Some(V::Str(m)), _) if m == "gemma4" => Kind::Spm,
             (Some(V::Str(m)), p) => {
                 let p = if let Some(V::Str(p)) = p { p.as_str() } else { "-" };
@@ -56,9 +82,12 @@ impl Tok {
         };
         let add_bos = match g.kv.get("tokenizer.ggml.add_bos_token") {
             Some(V::U(x)) => *x != 0,
-            _ => kind == Kind::Spm, // byte-level BPE models only add BOS when the GGUF says so
+            // byte-level BPE models only add BOS when the GGUF says so; Tekken defaults to adding it
+            _ => matches!(kind, Kind::Spm | Kind::Bytes(Pre::Tekken | Pre::TekkenNum3)),
         };
-        Ok(Tok { kind, add_bos, toks, kinds, ids, ranks, special, bos: g.num("tokenizer.ggml.bos_token_id")? as u32, eos })
+        // Qwen has no BOS token at all (and adds none)
+        let bos = g.num("tokenizer.ggml.bos_token_id").map_or(eos[0], |i| i as u32);
+        Ok(Tok { kind, add_bos, toks, kinds, ids, ranks, special, bos, eos })
     }
 
     fn bpe(&self, seg: &str, out: &mut Vec<u32>) {
@@ -94,7 +123,10 @@ impl Tok {
         if let Kind::Bytes(pre) = self.kind {
             for w in pre_split(pre, text) {
                 let mapped: String = w.bytes().map(|b| byte_char(b)).collect();
-                self.merge(&mapped, out);
+                match self.ids.get(&mapped) {
+                    Some(&i) if pre.ignores_merges() => out.push(i),
+                    _ => self.merge(&mapped, out),
+                }
             }
             return;
         }
@@ -313,10 +345,98 @@ fn k2_split(text: &str) -> Vec<String> {
     out
 }
 
-/// `joyai-llm`: \p{N}{1,3} | CJK runs | the word / punctuation / whitespace alternation from llama.cpp.
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)` at `i`: where the contraction ends.
+fn contraction(p: &[char], i: usize) -> Option<usize> {
+    if p.get(i) != Some(&'\'') {
+        return None;
+    }
+    let low = |k: usize| p.get(i + k).map(|c| c.to_ascii_lowercase());
+    match (low(1)?, low(2)) {
+        ('s' | 't' | 'm' | 'd', _) => Some(i + 2),
+        ('r' | 'v', Some('e')) | ('l', Some('l')) => Some(i + 3),
+        _ => None,
+    }
+}
+
+/// The patterns of llama.cpp's `llama4` (o200k), `qwen4` and `tekken` pre-tokenizers: where the
+/// match starting at `i` ends, trying the alternatives in the order the regex lists them.
+fn regex_match(pre: Pre, p: &[char], i: usize) -> Option<usize> {
+    let nl = |c: char| c == '\r' || c == '\n';
+    let run = |from: usize, f: &dyn Fn(char) -> bool| p[from..].iter().take_while(|&&c| f(c)).count();
+    // `[^\r\n\p{L}\p{N}]?` is greedy: try with that one-character prefix first, then without it
+    let starts = [(!(nl(p[i]) || is_l(p[i]) || is_n(p[i]))).then_some(i + 1), Some(i)];
+    let starts = starts.into_iter().flatten();
+    if pre == Pre::Qwen4 {
+        if let Some(end) = contraction(p, i) {
+            return Some(end);
+        }
+        // <prefix>[\p{L}\p{M}]+
+        for s in starts {
+            let n = run(s, &|c| is_l(c) || is_m(c));
+            if n > 0 {
+                return Some(s + n);
+            }
+        }
+    } else {
+        // words split on case: <prefix>[upper]*[lower]+ | <prefix>[upper]+[lower]*
+        let upper = |c: char| is_m(c) || (is_l(c) && flags(c) & LOWERCASE == 0);
+        let lower = |c: char| is_m(c) || (is_l(c) && flags(c) & (UPPERCASE | TITLECASE) == 0);
+        let suffixed = |end: usize| if matches!(pre, Pre::Llama4 | Pre::Inkling2) { contraction(p, end).unwrap_or(end) } else { end };
+        for s in starts.clone() {
+            // the two classes overlap (caseless letters, marks): back off until a lower one follows
+            for k in (0..=run(s, &upper)).rev() {
+                let n = run(s + k, &lower);
+                if n > 0 {
+                    return Some(suffixed(s + k + n));
+                }
+            }
+        }
+        for s in starts {
+            let n = run(s, &upper);
+            if n > 0 {
+                return Some(suffixed(s + n + run(s + n, &lower)));
+            }
+        }
+    }
+    let digits = run(i, &is_n);
+    if digits > 0 {
+        return Some(i + match pre {
+            Pre::Llama4 | Pre::Inkling2 => digits.min(3),
+            // \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})): the digits left over are a multiple of three
+            Pre::TekkenNum3 => (digits - 1) % 3 + 1,
+            _ => 1,
+        });
+    }
+    // <space>?[^\s\p{L}\p{N}]+ then trailing newlines (Qwen also keeps marks out and '/' is no newline)
+    let symbol = |c: char| !(is_ws(c) || is_l(c) || is_n(c) || (pre == Pre::Qwen4 && is_m(c)));
+    let tail = |c: char| nl(c) || (c == '/' && pre != Pre::Qwen4);
+    for s in [(p[i] == ' ').then_some(i + 1), Some(i)].into_iter().flatten() {
+        let n = run(s, &symbol);
+        if n > 0 {
+            return Some(s + n + run(s + n, &tail));
+        }
+    }
+    // \s*[\r\n]+ | \s+(?!\S) | \s+
+    let n = run(i, &is_ws);
+    if n == 0 {
+        return None;
+    }
+    if let Some(last) = p[i..i + n].iter().rposition(|&c| nl(c)) {
+        return Some(i + last + 1);
+    }
+    Some(if i + n < p.len() && n > 1 { i + n - 1 } else { i + n })
+}
+
+/// Split `text` into the pieces BPE runs on. `joyai-llm`: \p{N}{1,3} | CJK runs | the word /
+/// punctuation / whitespace alternation from llama.cpp.
 fn pre_split(pre: Pre, text: &str) -> Vec<String> {
-    if pre == Pre::K2 {
-        return k2_split(text);
+    match pre {
+        Pre::K2 => return k2_split(text),
+        Pre::Joyai => {}
+        _ => {
+            let pieces = resplit(vec![text.chars().collect()], &|p, i| regex_match(pre, p, i));
+            return pieces.into_iter().map(|p| p.into_iter().collect()).collect();
+        }
     }
     let nl = |c: char| c == '\r' || c == '\n';
     let ascii_p = |c: char| "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~".contains(c);
@@ -415,6 +535,32 @@ mod tests {
         assert_eq!(sp("x = (y);"), ["x", " =", " (", "y", ");"]);
         assert_eq!(sp("日本語です"), ["日本語です"]);
         assert_eq!(sp("tab\there"), ["tab", "\there"]);
+    }
+
+    #[test]
+    fn llama4_pre_tokenizer_splits_like_llama_cpp() {
+        let sp = |t: &str| pre_split(Pre::Llama4, t);
+        assert_eq!(sp("Hello world"), ["Hello", " world"]);
+        assert_eq!(sp("camelCaseHTTPServer"), ["camel", "Case", "HTTPServer"]); // o200k splits on case
+        assert_eq!(sp("we'RE done"), ["we'RE", " done"]);
+        assert_eq!(sp("12345 ok"), ["123", "45", " ok"]);
+        assert_eq!(sp("a/b //\n\nc  d"), ["a", "/b", " //\n\n", "c", " ", " d"]);
+        assert_eq!(sp("日本語です"), ["日本語です"]); // caseless letters are both cases
+    }
+
+    #[test]
+    fn qwen4_pre_tokenizer_splits_like_llama_cpp() {
+        let sp = |t: &str| pre_split(Pre::Qwen4, t);
+        assert_eq!(sp("I'm HereNow"), ["I", "'m", " HereNow"]);
+        assert_eq!(sp("12 x=3;\n"), ["1", "2", " x", "=", "3", ";\n"]);
+        assert_eq!(sp("a\u{301} !!"), ["a\u{301}", " !!"]); // marks belong to the word
+    }
+
+    #[test]
+    fn tekken_pre_tokenizers_differ_in_how_they_split_numbers() {
+        assert_eq!(pre_split(Pre::Tekken, "it's 1234"), ["it", "'s", " ", "1", "2", "3", "4"]);
+        assert_eq!(pre_split(Pre::TekkenNum3, "1234567.5"), ["1", "234", "567", ".", "5"]);
+        assert_eq!(pre_split(Pre::TekkenNum3, "x=12345;"), ["x", "=", "12", "345", ";"]);
     }
 
     #[test]

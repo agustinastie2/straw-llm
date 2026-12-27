@@ -2,18 +2,21 @@
 //! implement [`Engine`], and add it to [`MODELS`] below. Everything else (GGUF parsing, split
 //! shards, HTTP/disk sources, the weight pipe, kernels, KV stores, attention) is shared.
 use crate::gguf::{Gguf, Pipe, R, Source};
-use crate::quant::{Acts, matmul};
+use crate::quant::{Acts, dequant_row, matmul};
 use std::time::Duration;
 
 pub mod deepseek41;
 pub mod gemma4;
 pub mod kimi_k31;
 pub mod kv;
+pub mod mistral5;
+pub mod muse_glimmer;
+pub mod qwen4;
 
 pub use kv::{KvStore, KvType, kv_store};
 
 /// Registry: matched against `general.architecture` in the GGUF.
-pub const MODELS: &[Entry] = &[gemma4::ENTRY, deepseek41::ENTRY, kimi_k31::ENTRY];
+pub const MODELS: &[Entry] = &[gemma4::ENTRY, deepseek41::ENTRY, kimi_k31::ENTRY, muse_glimmer::ENTRY, qwen4::ENTRY, mistral5::ENTRY];
 
 pub struct Opts {
     pub mem: usize,
@@ -149,6 +152,111 @@ pub fn raw_f32(pipe: &mut Pipe, name: &str) -> R<Vec<f32>> {
     let mut v = vec![];
     pipe.each(name, |_, _, d| v.extend(d.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))))?;
     Ok(v)
+}
+
+/// A small tensor of any weight type streamed through the pipe and returned dequantized.
+pub fn dense(g: &Gguf, pipe: &mut Pipe, name: &str) -> R<Vec<f32>> {
+    let t = g.t(name)?;
+    let (ty, rb, ne0) = (t.ty, t.row_bytes(), t.dims[0] as usize);
+    let mut v = vec![0f32; t.rows() * ne0];
+    pipe.each(name, |r0, n, data| {
+        for i in 0..n {
+            dequant_row(ty, &data[i * rb..(i + 1) * rb], &mut v[(r0 + i) * ne0..(r0 + i + 1) * ne0]);
+        }
+    })?;
+    Ok(v)
+}
+
+/// One delta-rule update of a linear-attention head's state `m` (one row of `k.len()` floats per
+/// value dim): decay it, then learn the value `v` under the key `k` at rate `beta`.
+pub fn delta_step(m: &mut [f32], decay: f32, k: &[f32], v: &[f32], beta: f32) {
+    for (row, v) in m.chunks_exact_mut(k.len()).zip(v) {
+        row.iter_mut().for_each(|x| *x *= decay);
+        let d = (v - dot(row, k)) * beta;
+        row.iter_mut().zip(k).for_each(|(x, k)| *x += d * k);
+    }
+}
+
+/// Unit-length `x` (llama.cpp's `build_gdn_l2_norm`: the epsilon sits inside the square root).
+pub fn l2_unit(x: &mut [f32], eps: f32) {
+    let s = (x.iter().map(|v| v * v).sum::<f32>() + eps).sqrt().recip();
+    x.iter_mut().for_each(|v| *v *= s);
+}
+
+/// Causal depthwise conv over `[history | inputs]` of `width` channels (`w` is `[width][kernel]`),
+/// then SiLU. `hist` holds the last `kernel - 1` input rows and is moved past `x`.
+pub fn causal_conv_silu(hist: &mut Vec<f32>, x: &[f32], w: &[f32], width: usize) -> Vec<f32> {
+    let kern = w.len() / width;
+    let mut full = std::mem::take(hist);
+    full.extend_from_slice(x);
+    let mut out = vec![0f32; x.len()];
+    for (t, row) in out.chunks_exact_mut(width).enumerate() {
+        for (ch, o) in row.iter_mut().enumerate() {
+            let y: f32 = (0..kern).map(|j| w[ch * kern + j] * full[(t + j) * width + ch]).sum();
+            *o = y * sigmoid(y);
+        }
+    }
+    *hist = full.split_off(x.len());
+    out
+}
+
+/// Run `f(head, state, out)` for every head of equally sized `state` and `out` chunks, the heads
+/// spread over `threads`.
+pub fn par_heads(state: &mut [f32], per_state: usize, out: &mut [f32], per_out: usize, threads: usize, f: impl Fn(usize, &mut [f32], &mut [f32]) + Sync) {
+    let per = (state.len() / per_state).div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|s| {
+        for (ci, (st, o)) in state.chunks_mut(per * per_state).zip(out.chunks_mut(per * per_out)).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (i, (st, o)) in st.chunks_mut(per_state).zip(o.chunks_mut(per_out)).enumerate() {
+                    f(ci * per + i, st, o);
+                }
+            });
+        }
+    });
+}
+
+/// The persistent state of one linear-attention layer: a causal conv's history and the per-head
+/// delta-rule matrices. With a state file it is resident only while its layer runs; a file left
+/// over from an earlier run is never read.
+#[derive(Default)]
+pub struct Recurrent {
+    pub conv: Vec<f32>,
+    pub s: Vec<f32>,
+    saved: bool,
+}
+
+impl Recurrent {
+    /// Make `conv` / `s` hold the state: zeros at the start of a context.
+    pub fn load(&mut self, path: Option<&str>, conv: usize, s: usize) -> R<()> {
+        if !self.s.is_empty() {
+            return Ok(());
+        }
+        match path {
+            Some(path) if self.saved => {
+                let raw = std::fs::read(path)?;
+                if raw.len() != (conv + s) * 4 {
+                    return Err(format!("{path}: recurrent state has the wrong size").into());
+                }
+                self.conv = raw[..conv * 4].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                self.s = raw[conv * 4..].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            }
+            _ => (self.conv, self.s) = (vec![0.0; conv], vec![0.0; s]),
+        }
+        Ok(())
+    }
+
+    /// With a state file, write the state out and drop it.
+    pub fn save(&mut self, path: Option<&str>) -> R<()> {
+        if let Some(path) = path {
+            if let Some(dir) = std::path::Path::new(path).parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(path, self.conv.iter().chain(&self.s).flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+            (self.conv, self.s, self.saved) = (vec![], vec![], true);
+        }
+        Ok(())
+    }
 }
 
 pub fn softplus(x: f32) -> f32 {
@@ -437,6 +545,58 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The delta rule written out on `S[key][value]`: decay, error of the stored value, outer update.
+    #[test]
+    fn delta_step_matches_the_rule_written_out() {
+        let (nk, nv) = (4, 3);
+        let mut m = fill(nv * nk, 1); // row j holds column j of S
+        let mut s: Vec<f32> = (0..nk * nv).map(|x| m[(x % nv) * nk + x / nv]).collect();
+        let (k, v, decay, beta) = (fill(nk, 2), fill(nv, 3), 0.8f32, 0.6f32);
+        s.iter_mut().for_each(|x| *x *= decay);
+        let delta: Vec<f32> = (0..nv).map(|j| beta * (v[j] - (0..nk).map(|i| s[i * nv + j] * k[i]).sum::<f32>())).collect();
+        for i in 0..nk {
+            for j in 0..nv {
+                s[i * nv + j] += k[i] * delta[j];
+            }
+        }
+        delta_step(&mut m, decay, &k, &v, beta);
+        for i in 0..nk {
+            for j in 0..nv {
+                assert!((m[j * nk + i] - s[i * nv + j]).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn causal_conv_carries_history_across_blocks() {
+        let w = [0.5, -1.0, 2.0, 0.25, 0.0, 1.0]; // 2 channels, kernel 3
+        let x = fill(8, 4); // 4 rows
+        let mut whole = vec![0.0; 4];
+        let a = causal_conv_silu(&mut whole, &x, &w, 2);
+        let mut split = vec![0.0; 4];
+        let mut b = causal_conv_silu(&mut split, &x[..2], &w, 2);
+        b.extend(causal_conv_silu(&mut split, &x[2..], &w, 2));
+        assert_eq!((a.clone(), whole), (b, split));
+        let y = 2.0 * x[0]; // channel 0, first row: only the current-input tap sees anything
+        assert!((a[0] - y * sigmoid(y)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recurrent_state_round_trips_and_ignores_leftovers() {
+        let path = std::env::temp_dir().join(format!("straw-rec-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        std::fs::write(path, [1u8; 12]).unwrap(); // left over from an earlier run
+        let mut r = Recurrent::default();
+        r.load(Some(path), 1, 2).unwrap();
+        assert_eq!((&r.conv[..], &r.s[..]), (&[0.0][..], &[0.0, 0.0][..]));
+        (r.conv[0], r.s[1]) = (2.0, 3.0);
+        r.save(Some(path)).unwrap();
+        assert!(r.s.is_empty(), "dropped from memory once on disk");
+        r.load(Some(path), 1, 2).unwrap();
+        assert_eq!((&r.conv[..], &r.s[..]), (&[2.0][..], &[0.0, 3.0][..]));
+        let _ = std::fs::remove_file(path);
     }
 
     /// Spreading the heads over threads must not change a single bit.

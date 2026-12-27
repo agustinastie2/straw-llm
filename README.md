@@ -11,8 +11,8 @@
 ![rust](https://img.shields.io/badge/rust-2024_edition-orange?logo=rust&logoColor=white)
 ![unsafe](https://img.shields.io/badge/unsafe-forbidden-brightgreen)
 ![cpu](https://img.shields.io/badge/CPU-only-blue)
-![tests](https://img.shields.io/badge/tests-53_passing-brightgreen)
-![models](https://img.shields.io/badge/models-Gemma_4_·_DeepSeek_V4.1_·_Kimi_K3.1-8b5cf6)
+![tests](https://img.shields.io/badge/tests-70_passing-brightgreen)
+![models](https://img.shields.io/badge/models-Gemma_4_·_DeepSeek_V4.1_·_Kimi_K3.1_·_Muse_Glimmer_1.5_·_Qwen4_·_Mistral_5-8b5cf6)
 ![status](https://img.shields.io/badge/status-experimental-yellow)
 
 [Quick start](#-quick-start) ·
@@ -48,7 +48,7 @@ fetches **only the experts the router picked**.
 | 🪶 **Tiny footprint** | A 1.5 TB model ran in **983 MB** of RAM. The working-memory budget is a flag (`--mem`). |
 | 🌐 **Full network offload** | The model never has to touch your disk. A local cache is optional and only makes the *second* sip faster. |
 | 🦀 **Safe Rust, one dependency** | `#![forbid(unsafe_code)]`, no GPU, no C, no Python at run time. HTTPS comes from `ureq`. |
-| 🧩 **Pluggable models** | A model is one file plus one line. Gemma 4, DeepSeek V4.1 Flash and Kimi K3.1 Pro are in. |
+| 🧩 **Pluggable models** | A model is one file plus one line. Gemma 4, DeepSeek V4.1 Flash, Kimi K3.1 Pro, Muse Glimmer 1.5, Qwen4 and Mistral 5 are in. |
 | ✅ **Checked, not vibes** | Matches llama.cpp on tiny models (≤0.06% of logit range), tokenizers identical on real vocabularies, real weights answer correctly. |
 
 > **Honest label on the tin:** it is *slow*. A token from the 1.5 TB model costs ~87 GB of traffic. straw
@@ -212,13 +212,13 @@ small enough to run in a second but shaped so every special path (sparse attenti
 the residual stack) fires. Compare the two engines' logits:
 
 ```bash
-python3 tools/mktiny.py deepseek41 tiny.gguf --gguf-py ~/llama.cpp/gguf-py      # or: kimi-k31
+python3 tools/mktiny.py deepseek41 tiny.gguf --gguf-py ~/llama.cpp/gguf-py      # or: kimi-k31, muse-glimmer, qwen4exp, nemochonk
 
 # reference logits from llama.cpp (build llama-debug from its examples/)
-llama-debug -m tiny.gguf -p "abcdefghijklmnop" --save-logits --logits-output-dir ref -ngl 0 -fit off
+llama-debug -m tiny.gguf -p "abcdefghijklmnop" --save-logits --logits-output-dir ref -ngl 0 -fit off -ctk f32 -ctv f32 -fa off
 
 # straw on the same token ids (llama-debug prints them: here 3..18)
-./target/release/straw tiny.gguf --ids 3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18 --logits straw.bin
+./target/release/straw tiny.gguf --ids 3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18 --logits straw.bin --kv f32
 ```
 
 ```python
@@ -228,7 +228,7 @@ a, b = f("straw.bin"), f("ref/llamacpp-tiny.bin")
 print("max |diff| =", max(abs(x - y) for x, y in zip(a, b)), " range =", max(b) - min(b))
 ```
 
-Use **F32** weights for an exact comparison. Quantized random models can disagree through top-k flips; see
+Use **F32** weights, an f32 KV cache on both sides and plain attention (`-fa off`) for an exact comparison. Quantized random models can disagree through top-k flips; see
 [Correctness](#-correctness-what-was-actually-checked).
 
 ### 6. Add your own model
@@ -298,7 +298,8 @@ Limits worth knowing: there is **one model context**, so requests run one at a t
 cancels its generation and frees the model) and two conversations taking turns will not share the cache. The
 server uses plain HTTP on `std::net`: put a reverse proxy in front of it for TLS. Multi-turn chat templates for
 Gemma are built from its single-turn format; DeepSeek's and Kimi's follow the same pattern but only their
-single-turn forms were verified against real weights.
+single-turn forms were verified against real weights. The same goes for Muse Glimmer, Qwen4 and Mistral 5, whose
+templates follow the ones in their GGUFs.
 
 ## 🧠 Supported models
 
@@ -308,11 +309,19 @@ single-turn forms were verified against real weights.
 | `gemma4` | [Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf) | 3.4 GB | 1.4 GB | matches llama.cpp, real runs |
 | `deepseek41` | [DeepSeek V4.1 Flash 1017](https://huggingface.co/ggml-org/DeepSeek-V4.1-Flash-1017-GGUF) (Q2_K, 6 shards) | 335 GB | 11.7 GB | tiny models match llama.cpp; **real weights answer correctly** |
 | `kimi-k31` | [Kimi K3.1 Pro](https://huggingface.co/DevQuasar/moonshotai.Kimi-K3.1-Pro-GGUF) (MXFP4_MOE, 33 shards) | 1.5 TB | 87 GB | tiny models match llama.cpp; **real weights answer correctly** (pure network, no disk) |
+| `muse-glimmer` | [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (dense, Q4_K) | 15.7 GB | 14.9 GB | tiny models match llama.cpp; **real weights answer correctly** |
+| `qwen4exp` | [Qwen4-35B-A3B](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) (Q4_K_M, 3 shards) | 33 GB | 3.3 GB | tiny models match llama.cpp; **real weights answer correctly** |
+| `nemochonk` | [Mistral 5 Nano preview](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) (MXFP4) | 53 GB | 5.5 GB | tiny models match llama.cpp; **real weights answer correctly** |
+| `nemochonk` | [Mistral 5 Flash preview](https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF) (MXFP4, 3 shards) | 233 GB | 20.3 GB | shares Nano's code; real headers checked, never run |
 
 Sharded models are opened from the URL of their **first** shard (`…-00001-of-00033.gguf`); the siblings are found
 automatically. The Kimi GGUF is a community upload; any URL or path to a compatible GGUF works instead.
 
-**Supported tensor types:** F32, F16, BF16, Q4_0, Q8_0, Q2_K, Q6_K, MXFP4, IQ4_NL. A GGUF using another type
+Chat templates skip the thinking channel. Qwen4 is told its reasoning effort is off; Mistral 5 has no such
+setting (at `low` it still opens a `[THINK]` block), so straw asks for `low` and hands it an empty, closed one. For Mistral 5 use GGUFs with llama.cpp's `nemochonk`
+architecture: the community `mistral5` files name their tensors differently and are not supported.
+
+**Supported tensor types:** F32, F16, BF16, Q4_0, Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, MXFP4, IQ4_NL. A GGUF using another type
 stops with a clear "unsupported ggml type" message rather than guessing.
 
 <div align="center">
@@ -342,9 +351,9 @@ stops with a clear "unsupported ggml type" message rather than guessing.
 - **KV precision.** Cached K/V rows are stored as f16 by default (`--kv f16`, half the memory of f32), or Q8
   blocks (`--kv q8`, about a quarter) or exact f32 (`--kv f32`). RAM and disk stores share one codec and return
   bit-identical values; rows are decoded to f32 once per block and shared by every head of a KV group.
-- **State on disk.** With `--state DIR`, KV caches and Kimi's recurrent KDA state are files; only the running
-  layer's state is in RAM.
-- **Kernels.** Q8_0, Q4_0, Q2_K, Q6_K, MXFP4, IQ4_NL, BF16/F16/F32 in safe Rust, row-parallel with
+- **State on disk.** With `--state DIR`, KV caches and the recurrent state of linear-attention layers (Kimi,
+  Qwen4, Mistral 5) are files; only the running layer's state is in RAM.
+- **Kernels.** Q8_0, Q4_0, Q2_K, Q4_K, Q5_K, Q6_K, MXFP4, IQ4_NL, BF16/F16/F32 in safe Rust, row-parallel with
   `std::thread::scope`. Every format is checked against gguf-py's reference dequantizer.
 - **Sources.** HTTP range / local file / split-GGUF shards, optionally wrapped by a sparse local cache and a
   Q8_0→Q4_0 "squeeze" view.
@@ -471,6 +480,14 @@ cap at their window), unless you use `--state`; and the tokenizer (~130 MB, skip
   Kimi GGUFs.
 - **Real weights.** DeepSeek and Kimi both produce correct, coherent answers (above). A factual answer from 93 layers
   of real MXFP4 weights is strong evidence the whole stack is right: a bug gives garbage, not " Paris."
+- **Muse Glimmer, Qwen4, Mistral 5 on tiny models.** With F32 weights, an f32 cache and llama.cpp's `-fa off`,
+  straw's logits are within 2e-5 (absolute) of llama.cpp's, with sparse selection, multi-block prompts and disk
+  state exercised. With quantized weights the two differ more (both quantise activations); measured against the
+  same weights dequantized to F32, straw's error is about the same as llama.cpp's or smaller.
+- **Their tokenizers.** `llama4`, `inkling2`, `qwen4` and `tekken-num3` are identical to
+  `llama-tokenize` on six randomised multilingual texts of 21k–27k tokens, with the real vocabularies.
+- **Their real weights.** Muse Glimmer 1.5 (Q4_K), Qwen4-35B-A3B (Q4_K_M) and Mistral 5 Nano (MXFP4) each answer
+  "What is the capital of France?" with Paris, in about 1.1–1.3 GB of RAM. Mistral 5 Flash has not been run.
 - **Gemma.** Greedy output matches llama.cpp on 8 of 10 prompts (26B); the others diverge where the top two tokens
   are 0.12–0.25 logits apart.
 
@@ -514,8 +531,8 @@ Set `HF_TOKEN`; it is sent as a Bearer token to the original host only, never to
 <details>
 <summary><b>Which quantizations work?</b></summary>
 
-Whatever the GGUF stores, as long as it is F32, F16, BF16, Q4_0, Q8_0, Q2_K, Q6_K, MXFP4 or IQ4_NL. Other types
-(Q4_K, IQ2_XXS, …) stop with an "unsupported ggml type" message.
+Whatever the GGUF stores, as long as it is F32, F16, BF16, Q4_0, Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, MXFP4 or IQ4_NL. Other types
+(Q3_K, IQ2_XXS, …) stop with an "unsupported ggml type" message.
 </details>
 
 <details>
@@ -602,14 +619,14 @@ Hugging Face hands out signed CDN links. straw re-resolves them and retries with
 - [ ] More architectures (the registry makes each one a file; see [tutorial 6](#6-add-your-own-model))
 - [ ] SIMD-tuned weight kernels (the attention dot is already written for the vectoriser; the matmuls are portable safe Rust)
 
-**Done:** layer-major streaming · on-demand experts · flash-style attention · split GGUF · Q8_0/Q4_0/Q2_K/Q6_K/MXFP4/IQ4_NL/BF16
-kernels · exact tokenizers · disk-backed KV and recurrent state · capped cache · squeeze · three model families · f16/q8 KV cache ·
+**Done:** layer-major streaming · on-demand experts · flash-style attention · split GGUF · Q8_0/Q4_0/Q2_K/Q4_K/Q5_K/Q6_K/MXFP4/IQ4_NL/BF16
+kernels · exact tokenizers · disk-backed KV and recurrent state · capped cache · squeeze · six model families · f16/q8 KV cache ·
 split-K threaded attention · OpenAI-compatible server with context reuse.
 
 ## 🤝 Contributing
 
 ```bash
-cargo test --release            # 53 tests: kernels vs gguf-py goldens, GGUF/shard parsing, pipe, cache, tokenizers, attention, KV codecs, JSON, sampler, session, server
+cargo test --release            # 70 tests: kernels vs gguf-py goldens, GGUF/shard parsing, pipe, cache, tokenizers, attention, KV codecs, JSON, sampler, session, server
 cargo test --release -- --ignored --nocapture bench_attention   # attention timings (f32/f16/q8, 1 vs N threads)
 python3 tools/mkassets.py       # regenerate the README images in assets/
 ```
@@ -629,7 +646,7 @@ src/models/kv.rs       KV stores (RAM / disk) and the f32 / f16 / q8 row codec
 src/session.rs         one reusable context: prefix reuse, stop strings, cancellation
 src/server.rs, json.rs OpenAI-compatible HTTP server (std::net) and its JSON parser
 src/sampler.rs         greedy / temperature / top-k / top-p sampling
-src/models/*.rs        gemma4 · deepseek41 · kimi_k31
+src/models/*.rs        gemma4 · deepseek41 · kimi_k31 · muse_glimmer · qwen4 · mistral5
 tools/mktiny.py        tiny test-model generator       tools/mkassets.py   README images
 ```
 
@@ -637,8 +654,9 @@ tools/mktiny.py        tiny test-model generator       tools/mkassets.py   READM
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** and its `gguf-py`: the reference every port is checked against;
   quantization constants and `src/unicode.rs` (generated from its Unicode tables, MIT licensed) come from there.
-- **DeepSeek**'s `inference/model.py` and **Moonshot**'s Kimi release, **Google**'s Gemma 4, and the people who
-  published GGUFs (ggml-org, DevQuasar).
+- **DeepSeek**'s `inference/model.py` and **Moonshot**'s Kimi release, **Google**'s Gemma 4, **Meta**'s Muse
+  Glimmer, **Alibaba**'s Qwen4, **Mistral AI**'s Mistral 5, and the people who published GGUFs (ggml-org,
+  meta-models, DevQuasar).
 - **[ureq](https://github.com/algesten/ureq)** for the HTTPS client.
 
 **License:** this repository does not have a license file yet; add one before reusing the code. Model weights keep

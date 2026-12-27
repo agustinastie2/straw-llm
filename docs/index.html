@@ -118,7 +118,7 @@
     <div class="stat"><b>983 MB</b><span>peak RAM while answering with the 1.5 TB Kimi K3.1 Pro</span></div>
     <div class="stat"><b>0 bytes</b><span>of model written to disk (the cache is optional)</span></div>
     <div class="stat"><b>0</b><span><code>unsafe</code> blocks in straw's own code</span></div>
-    <div class="stat"><b>3</b><span>model families: Gemma 4, DeepSeek V4.1, Kimi K3.1</span></div>
+    <div class="stat"><b>6</b><span>model families: Gemma 4, DeepSeek V4.1, Kimi K3.1, Muse Glimmer 1.5, Qwen4, Mistral 5</span></div>
   </div>
 
   <section id="why">
@@ -159,7 +159,7 @@ cargo build --release
       <div><h3>Layer-major</h3><p>A block of tokens goes through layer 0, then 1, and so on. Each weight tensor arrives in row-chunks, is multiplied against all tokens of the block, and is dropped. Each weight is fetched once per block, not once per token.</p></div>
       <div><h3>Experts on demand</h3><p>In a mixture-of-experts layer the router runs first. Only the experts it picked (8 of 128, 6 of 384, 16 of 896) are fetched on a second pipe while the dense half computes.</p></div>
       <div><h3>Flash-style attention</h3><p>One shared <code>attend()</code> streams K/V in blocks with an online softmax, so no score vector is ever materialised and the KV cache can live in files (<code>--state</code>).</p></div>
-      <div><h3>Safe-Rust kernels</h3><p>Q8_0, Q4_0, Q2_K, Q6_K, MXFP4, IQ4_NL, BF16/F16/F32, each checked against gguf-py's reference dequantizer.</p></div>
+      <div><h3>Safe-Rust kernels</h3><p>Q8_0, Q4_0, Q2_K, Q4_K, Q5_K, Q6_K, MXFP4, IQ4_NL, BF16/F16/F32, each checked against gguf-py's reference dequantizer.</p></div>
     </div>
     <figure>
       <img src="assets/ram.svg" alt="Model size versus RAM actually used" width="900">
@@ -176,6 +176,10 @@ cargo build --release
         <tr><td><a href="https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf">Gemma 4 E2B</a></td><td class="n">3.4 GB</td><td class="n">1.4 GB</td><td>matches llama.cpp, real runs</td></tr>
         <tr><td><a href="https://huggingface.co/ggml-org/DeepSeek-V4.1-Flash-1017-GGUF">DeepSeek V4.1 Flash 1017</a> (Q2_K, 6 shards)</td><td class="n">335 GB</td><td class="n">11.7 GB</td><td>tiny models match llama.cpp; real weights answer correctly</td></tr>
         <tr><td><a href="https://huggingface.co/DevQuasar/moonshotai.Kimi-K3.1-Pro-GGUF">Kimi K3.1 Pro</a> (MXFP4_MOE, 33 shards)</td><td class="n">1.5 TB</td><td class="n">87 GB</td><td>tiny models match llama.cpp; real weights answer correctly, pure network, no disk</td></tr>
+        <tr><td><a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF">Muse Glimmer 1.5 30B</a> (Q4_K)</td><td class="n">15.7 GB</td><td class="n">14.9 GB</td><td>tiny models match llama.cpp; real weights answer correctly</td></tr>
+        <tr><td><a href="https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF">Qwen4-35B-A3B</a> (Q4_K_M, 3 shards)</td><td class="n">33 GB</td><td class="n">3.3 GB</td><td>tiny models match llama.cpp; real weights answer correctly</td></tr>
+        <tr><td><a href="https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF">Mistral 5 Nano preview</a> (MXFP4)</td><td class="n">53 GB</td><td class="n">5.5 GB</td><td>tiny models match llama.cpp; real weights answer correctly</td></tr>
+        <tr><td><a href="https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF">Mistral 5 Flash preview</a> (MXFP4, 3 shards)</td><td class="n">233 GB</td><td class="n">20.3 GB</td><td>shares Nano's code; real headers checked, never run</td></tr>
       </tbody>
     </table></div>
     <figure>

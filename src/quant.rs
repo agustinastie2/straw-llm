@@ -1,4 +1,5 @@
-//! The only numeric kernels: Q4_0 x Q8 integer dot, Q6_K and F16/F32 dots, all row-parallel.
+//! The only numeric kernels: integer dots of 4- and 5-bit weights against Q8 activations (Q4_0,
+//! Q8_0, Q4_K, Q5_K, IQ4_NL, MXFP4), Q2_K, Q6_K and F16/BF16/F32 dots, all row-parallel.
 use crate::gguf::row_bytes;
 
 /// f32 -> IEEE half bits (round to nearest even; overflow saturates to infinity).
@@ -111,6 +112,46 @@ fn dot_q4_0(row: &[u8], xs: &[f32], xq: &[i8]) -> f32 {
             s += ((q & 15) as i32 - 8) * lo[j] as i32 + ((q >> 4) as i32 - 8) * hi[j] as i32;
         }
         acc += f16(u16::from_le_bytes([b[0], b[1]])) * xs[i] * s as f32;
+    }
+    acc
+}
+
+/// One 256-weight Q4_K (144 bytes) or Q5_K (176 bytes) super-block as eight groups of 32 weights:
+/// calls `f(group, scale, min, quants)`, each weight being `scale * q - min`.
+#[inline(always)]
+fn qk_groups(b: &[u8], five: bool, mut f: impl FnMut(usize, f32, f32, &[u8; 32])) {
+    let (d, dmin) = (le16(b), le16(&b[2..]));
+    let sc = &b[4..16]; // eight 6-bit scales and eight 6-bit mins
+    let (high, low) = b[16..].split_at(if five { 32 } else { 0 });
+    for g in 0..8 {
+        let (s, m) = match g {
+            0..4 => (sc[g] & 63, sc[g + 4] & 63),
+            _ => ((sc[g + 4] & 15) | ((sc[g - 4] >> 6) << 4), (sc[g + 4] >> 4) | ((sc[g] >> 6) << 4)),
+        };
+        // groups 2j and 2j+1 are the low and high nibbles of the same 32 bytes
+        let mut q = [0u8; 32];
+        q.iter_mut().zip(&low[g / 2 * 32..]).for_each(|(q, &v)| *q = (v >> (g % 2 * 4)) & 15);
+        if five {
+            q.iter_mut().zip(high).for_each(|(q, &h)| *q |= ((h >> g) & 1) << 4);
+        }
+        f(g, d * s as f32, dmin * m as f32, &q);
+    }
+}
+
+/// Q4_K / Q5_K against Q8 activations: a group has one scale and min and lines up with one
+/// activation block, so `dot = x_scale * (scale * sum(q x) - min * sum(x))`.
+fn dot_qk(row: &[u8], five: bool, xs: &[f32], xq: &[i8]) -> f32 {
+    let mut acc = 0f32;
+    for (i, b) in row.chunks_exact(if five { 176 } else { 144 }).enumerate() {
+        qk_groups(b, five, |g, scale, min, q| {
+            let at = i * 8 + g;
+            let (mut qx, mut x) = (0i32, 0i32);
+            for (&q, &v) in q.iter().zip(&xq[at * 32..at * 32 + 32]) {
+                qx += q as i32 * v as i32;
+                x += v as i32;
+            }
+            acc += xs[at] * (scale * qx as f32 - min * x as f32);
+        });
     }
     acc
 }
@@ -256,6 +297,13 @@ pub fn dequant_row(ty: u32, row: &[u8], out: &mut [f32]) {
             }
         }
         10 => row.chunks_exact(84).zip(out.chunks_exact_mut(256)).for_each(|(b, y)| q2k_block(b, y)),
+        12 | 13 => {
+            for (b, y) in row.chunks_exact(crate::gguf::block(ty).1).zip(out.chunks_exact_mut(256)) {
+                qk_groups(b, ty == 13, |g, scale, min, q| {
+                    y[g * 32..g * 32 + 32].iter_mut().zip(q).for_each(|(o, &q)| *o = scale * q as f32 - min);
+                });
+            }
+        }
         14 => dequant_q6k(row, out),
         _ => panic!("unsupported type {ty}"),
     }
@@ -269,6 +317,7 @@ fn dot(ty: u32, row: &[u8], a: &Acts, b: usize) -> f32 {
         20 => dot_lut4(row, 18, le16, &IQ4NL, &a.s[b * n / 32..(b + 1) * n / 32], &a.q[b * n..(b + 1) * n]),
         39 => dot_lut4(row, 17, |b| e8m0_half(b[0]), &FP4, &a.s[b * n / 32..(b + 1) * n / 32], &a.q[b * n..(b + 1) * n]),
         10 => dot_q2k(row, &a.f[b * n..(b + 1) * n]),
+        12 | 13 => dot_qk(row, ty == 13, &a.s[b * n / 32..(b + 1) * n / 32], &a.q[b * n..(b + 1) * n]),
         30 => row.chunks_exact(2).zip(&a.f[b * n..]).map(|(w, x)| f32::from_bits((u16::from_le_bytes([w[0], w[1]]) as u32) << 16) * x).sum(),
         14 => dot_q6k(row, &a.f[b * n..(b + 1) * n]),
         1 => row.chunks_exact(2).zip(&a.f[b * n..]).map(|(w, x)| f16(u16::from_le_bytes([w[0], w[1]])) * x).sum(),
@@ -416,6 +465,15 @@ mod tests {
         golden(8, &q8, &[0.0, 0.8125, -3.8125, -3.0, -2.1875, -6.8125], 19.0);
         let q4 = [0x2C00u16.to_le_bytes().to_vec(), (0..16).map(|i| ((i * 13 + 3) % 256) as u8).collect()].concat();
         golden(2, &q4, &[-0.3125, -0.5, -0.125, -0.5, -0.4375, 0.25], -2.6875);
+        for (ty, size, want, sum) in [
+            (12, 144, [7.9375, 17.625, 17.625, 27.3125, 6.0, -1.125], 3395.75),
+            (13, 176, [56.375, 4.0625, 4.0625, 44.75, 23.4375, -1.125], 7468.8125),
+        ] {
+            let mut k: Vec<u8> = (0..size).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+            k[..2].copy_from_slice(&0x2C00u16.to_le_bytes());
+            k[2..4].copy_from_slice(&0x2800u16.to_le_bytes());
+            golden(ty, &k, &want, sum);
+        }
         let bf: Vec<u8> = [0x3f80u16, 0xc020, 0x4049].iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut y = [0f32; 3];
         dequant_row(30, &bf, &mut y);

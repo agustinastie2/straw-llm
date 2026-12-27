@@ -5,7 +5,7 @@
 //! with no RoPE at all, restricted to the top-k cells a lightning indexer picks. A cross-layer
 //! residual stack mixes banked layer inputs by softmax scores, and the feed-forward is a latent MoE
 //! (experts run in a smaller space, SiTU activation) plus shared experts.
-use super::{Attn, Engine, Entry, KvStore, Msg, Opts, Sel, Stats, attend_parts, kv_store, mm, mm_groups, raw_f32, rms, sigmoid, softplus};
+use super::{Attn, Engine, Entry, KvStore, Msg, Opts, Recurrent, Sel, Stats, attend_parts, kv_store, mm, mm_groups, raw_f32, rms, sigmoid, softplus};
 use crate::gguf::{Gguf, Job, Pipe, R, Source, par_read};
 use crate::quant::{Acts, dequant_row};
 use std::collections::{BTreeMap, HashMap};
@@ -121,42 +121,15 @@ impl Cfg {
     }
 }
 
-/// Persistent state of one KDA layer: the last `conv - 1` projected inputs of q, k, v and the
-/// per-head `khd x khd` delta-rule state (`s[h][i][j]`, i = key dim, j = value dim).
-#[derive(Default)]
-struct Kda {
-    conv: [Vec<f32>; 3], // [conv - 1][d_inner] each
-    s: Vec<f32>,
-}
-
-impl Kda {
-    /// With a state file the big matrix is only resident while its layer runs.
-    fn load(&mut self, path: Option<&str>) {
-        if let (true, Some(path)) = (self.s.is_empty(), path) {
-            if let Ok(raw) = std::fs::read(path) {
-                self.s = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-            }
-        }
-    }
-    fn save(&mut self, path: Option<&str>) -> R<()> {
-        if let Some(path) = path {
-            if let Some(dir) = std::path::Path::new(path).parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::write(path, self.s.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
-            self.s = vec![];
-        }
-        Ok(())
-    }
-}
-
 pub struct Model<'a> {
     src: &'a dyn Source,
     g: &'a Gguf,
     o: Opts,
     c: Cfg,
     norms: HashMap<String, Vec<f32>>,
-    kda: Vec<Option<Kda>>,
+    /// Per KDA layer: the last `conv - 1` projected inputs of q, k and v (one after another), and the
+    /// per-head `khd x khd` delta-rule state (`s[h][i][j]`, i = key dim, j = value dim).
+    kda: Vec<Option<Recurrent>>,
     mla: Vec<Option<Box<dyn KvStore>>>,
     ik: Vec<Option<Box<dyn KvStore>>>,
     pos: usize,
@@ -225,7 +198,7 @@ impl<'a> Model<'a> {
         let (kv_d, ik_d) = (c.kvr + c.rd, c.ix_d);
         let mla = (0..c.nl).map(|l| (!c.kda[l]).then(|| kv_store(&o, &format!("kimi-mla-{l}"), kv_d, c.kvr)).transpose()).collect::<R<Vec<_>>>()?;
         let ik = (0..c.nl).map(|l| (!c.kda[l] && c.ix_own[l]).then(|| kv_store(&o, &format!("kimi-ik-{l}"), ik_d, 0)).transpose()).collect::<R<Vec<_>>>()?;
-        let kda = (0..c.nl).map(|l| c.kda[l].then(Kda::default)).collect();
+        let kda = (0..c.nl).map(|l| c.kda[l].then(Recurrent::default)).collect();
         Ok(Model { src, g, o, c, norms, kda, mla, ik, pos: 0, waited: Duration::ZERO, expert_loads: 0 })
     }
 
@@ -409,17 +382,14 @@ impl<'a> Model<'a> {
 
         // persistent state for this layer
         let spill = self.kda_path(l);
-        self.kda[l].as_mut().unwrap().load(spill.as_deref());
+        let hl = (kc - 1) * di; // one conv history
         let st = self.kda[l].as_mut().unwrap();
-        if st.s.is_empty() {
-            st.s = vec![0f32; nh * hd * hd];
-            st.conv.iter_mut().for_each(|v| *v = vec![0f32; (kc - 1) * di]);
-        }
+        st.load(spill.as_deref(), 3 * hl, nh * hd * hd)?;
         // causal depthwise conv over [history | new inputs], then SiLU
         let mut conv_out: Vec<Vec<f32>> = vec![];
         for (n, inp) in qkv.iter().enumerate() {
-            let hist = &mut st.conv[n];
-            let mut full = hist.clone();
+            let hist = &mut st.conv[n * hl..(n + 1) * hl];
+            let mut full = hist.to_vec();
             full.extend_from_slice(inp);
             let mut o = vec![0f32; b * di];
             for t in 0..b {
@@ -429,7 +399,7 @@ impl<'a> Model<'a> {
                     o[t * di + ch] = s * sigmoid(s);
                 }
             }
-            *hist = full[b * di..].to_vec();
+            hist.copy_from_slice(&full[b * di..]);
             conv_out.push(o);
         }
         // decay gate: g = lower_bound * sigmoid(-(a_h * (f_b(f_a x) + dt_bias))); beta = sigmoid(.)
@@ -660,14 +630,7 @@ impl Engine for Model<'_> {
         for st in self.mla.iter_mut().chain(self.ik.iter_mut()).flatten() {
             st.clear()?;
         }
-        for l in 0..self.c.nl {
-            if self.kda[l].is_some() {
-                self.kda[l] = Some(Kda::default());
-                if let Some(path) = self.kda_path(l) {
-                    let _ = std::fs::remove_file(path); // else `Kda::load` would resurrect the old state
-                }
-            }
-        }
+        self.kda.iter_mut().flatten().for_each(|st| *st = Recurrent::default());
         self.pos = 0;
         Ok(())
     }

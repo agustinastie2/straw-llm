@@ -449,10 +449,12 @@ pub fn block(ty: u32) -> (usize, usize) {
         2 | 20 => (32, 18),
         8 => (32, 34),
         10 => (256, 84),
+        12 => (256, 144),
+        13 => (256, 176),
         14 => (256, 210),
         30 => (1, 2),
         39 => (32, 17),
-        _ => panic!("unsupported ggml type {ty} (straw handles F32, F16, BF16, Q4_0, Q8_0, Q2_K, Q6_K, IQ4_NL, MXFP4)"),
+        _ => panic!("unsupported ggml type {ty} (straw handles F32, F16, BF16, Q4_0, Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ4_NL, MXFP4)"),
     }
 }
 
@@ -602,7 +604,11 @@ impl Gguf {
         for _ in 0..nt {
             let name = r.str()?;
             let nd = r.u32()? as usize;
-            let dims = (0..nd).map(|_| r.u64()).collect::<R<Vec<_>>>()?;
+            let mut dims = (0..nd).map(|_| r.u64()).collect::<R<Vec<_>>>()?;
+            // llama-quantize writes every shape with four dimensions: [n, 1, 1, 1] is a vector
+            while dims.len() > 1 && dims.last() == Some(&1) {
+                dims.pop();
+            }
             info.push((name, dims, r.u32()?, r.u64()?));
         }
         let align = match kv.get("general.alignment") {

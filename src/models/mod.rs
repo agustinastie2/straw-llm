@@ -9,13 +9,14 @@ pub mod deepseek41;
 pub mod gemma4;
 pub mod kimi_k31;
 pub mod kv;
+pub mod mistral5;
 pub mod muse_glimmer;
 pub mod qwen4;
 
 pub use kv::{KvStore, KvType, kv_store};
 
 /// Registry: matched against `general.architecture` in the GGUF.
-pub const MODELS: &[Entry] = &[gemma4::ENTRY, deepseek41::ENTRY, kimi_k31::ENTRY, muse_glimmer::ENTRY, qwen4::ENTRY];
+pub const MODELS: &[Entry] = &[gemma4::ENTRY, deepseek41::ENTRY, kimi_k31::ENTRY, muse_glimmer::ENTRY, qwen4::ENTRY, mistral5::ENTRY];
 
 pub struct Opts {
     pub mem: usize,
@@ -180,6 +181,39 @@ pub fn delta_step(m: &mut [f32], decay: f32, k: &[f32], v: &[f32], beta: f32) {
 pub fn l2_unit(x: &mut [f32], eps: f32) {
     let s = (x.iter().map(|v| v * v).sum::<f32>() + eps).sqrt().recip();
     x.iter_mut().for_each(|v| *v *= s);
+}
+
+/// Causal depthwise conv over `[history | inputs]` of `width` channels (`w` is `[width][kernel]`),
+/// then SiLU. `hist` holds the last `kernel - 1` input rows and is moved past `x`.
+pub fn causal_conv_silu(hist: &mut Vec<f32>, x: &[f32], w: &[f32], width: usize) -> Vec<f32> {
+    let kern = w.len() / width;
+    let mut full = std::mem::take(hist);
+    full.extend_from_slice(x);
+    let mut out = vec![0f32; x.len()];
+    for (t, row) in out.chunks_exact_mut(width).enumerate() {
+        for (ch, o) in row.iter_mut().enumerate() {
+            let y: f32 = (0..kern).map(|j| w[ch * kern + j] * full[(t + j) * width + ch]).sum();
+            *o = y * sigmoid(y);
+        }
+    }
+    *hist = full.split_off(x.len());
+    out
+}
+
+/// Run `f(head, state, out)` for every head of equally sized `state` and `out` chunks, the heads
+/// spread over `threads`.
+pub fn par_heads(state: &mut [f32], per_state: usize, out: &mut [f32], per_out: usize, threads: usize, f: impl Fn(usize, &mut [f32], &mut [f32]) + Sync) {
+    let per = (state.len() / per_state).div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|s| {
+        for (ci, (st, o)) in state.chunks_mut(per * per_state).zip(out.chunks_mut(per * per_out)).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (i, (st, o)) in st.chunks_mut(per_state).zip(o.chunks_mut(per_out)).enumerate() {
+                    f(ci * per + i, st, o);
+                }
+            });
+        }
+    });
 }
 
 /// The persistent state of one linear-attention layer: a causal conv's history and the per-head
@@ -533,6 +567,20 @@ mod tests {
                 assert!((m[j * nk + i] - s[i * nv + j]).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn causal_conv_carries_history_across_blocks() {
+        let w = [0.5, -1.0, 2.0, 0.25, 0.0, 1.0]; // 2 channels, kernel 3
+        let x = fill(8, 4); // 4 rows
+        let mut whole = vec![0.0; 4];
+        let a = causal_conv_silu(&mut whole, &x, &w, 2);
+        let mut split = vec![0.0; 4];
+        let mut b = causal_conv_silu(&mut split, &x[..2], &w, 2);
+        b.extend(causal_conv_silu(&mut split, &x[2..], &w, 2));
+        assert_eq!((a.clone(), whole), (b, split));
+        let y = 2.0 * x[0]; // channel 0, first row: only the current-input tap sees anything
+        assert!((a[0] - y * sigmoid(y)).abs() < 1e-6);
     }
 
     #[test]

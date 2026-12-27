@@ -8,7 +8,7 @@
 //! One layer adds per-layer n-gram hash embeddings (PLE) to the streams; the feed-forward is a sparse
 //! MoE with a gated shared expert. Layer-major like the others: weights stream through once per block
 //! of tokens, and only the experts that block routes to are fetched.
-use super::{Attn, Engine, Entry, KvStore, Msg, Opts, Recurrent, Sel, Stats, attend, delta_step, dense, dot, kv_store, l2_unit, mm, rms, rope, sigmoid, softplus};
+use super::{Attn, Engine, Entry, KvStore, Msg, Opts, Recurrent, Sel, Stats, attend, causal_conv_silu, delta_step, dense, dot, kv_store, l2_unit, mm, par_heads, rms, rope, sigmoid, softplus};
 use crate::gguf::{Gguf, Job, Pipe, R, Source, par_read};
 use crate::quant::{Acts, dequant_row};
 use std::collections::{BTreeMap, HashMap};
@@ -565,16 +565,7 @@ impl<'a> Model<'a> {
 
         let spill = self.state_path(l);
         self.recr[l].load(spill.as_deref(), (kern - 1) * cd, nv * khd * khd)?;
-        // causal depthwise conv over [history | new inputs], then SiLU
-        let mut full = std::mem::take(&mut self.recr[l].conv);
-        full.extend_from_slice(&qkv);
-        for t in 0..b {
-            for ch in 0..cd {
-                let y: f32 = (0..kern).map(|j| w[ch * kern + j] * full[(t + j) * cd + ch]).sum();
-                qkv[t * cd + ch] = silu(y);
-            }
-        }
-        self.recr[l].conv = full.split_off(b * cd);
+        let mut qkv = causal_conv_silu(&mut self.recr[l].conv, &qkv, &w, cd);
         for r in qkv.chunks_exact_mut(cd) {
             r[..2 * kd].chunks_exact_mut(khd).for_each(|h| l2_unit(h, eps));
         }
@@ -589,18 +580,8 @@ impl<'a> Model<'a> {
                 o.iter_mut().zip(m.chunks_exact(khd)).for_each(|(o, row)| *o = dot(row, q) * scale);
             }
         };
-        let per = nv.div_ceil(self.o.threads.max(1));
         let mut by_head = vec![0f32; nv * b * khd];
-        std::thread::scope(|s| {
-            for (ci, (m, o)) in self.recr[l].s.chunks_mut(per * khd * khd).zip(by_head.chunks_mut(per * b * khd)).enumerate() {
-                let head = &head;
-                s.spawn(move || {
-                    for (i, (m, o)) in m.chunks_mut(khd * khd).zip(o.chunks_mut(b * khd)).enumerate() {
-                        head(ci * per + i, m, o);
-                    }
-                });
-            }
-        });
+        par_heads(&mut self.recr[l].s, khd * khd, &mut by_head, b * khd, self.o.threads, head);
         self.recr[l].save(spill.as_deref())?;
 
         let gain = self.nrm(&p("ssm_norm"))?;
